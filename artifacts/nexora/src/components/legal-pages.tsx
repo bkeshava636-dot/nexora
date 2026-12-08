@@ -66,15 +66,7 @@ export function PrivacyPage() {
           <section>
             <h2 className="text-base font-bold text-[hsl(var(--foreground))] mb-2">3. Cookies and Advertising</h2>
             <p>
-              Nexora uses standard first-party session cookies necessary for website navigation and CSRF security. Google AdSense is included to help offset server and database hosting costs. Third-party vendors, including Google, use cookies to display ads based on prior visits. Visitors can manage or disable personalized ad cookies through{" "}
-              <a
-                href="https://adssettings.google.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[hsl(var(--primary))] underline"
-              >
-                Google Ads Settings
-              </a>.
+              Nexora uses standard first-party session cookies necessary for website navigation and CSRF security. Third-party advertising services (Monetag) are included to help offset server and database hosting costs. Third-party vendors use cookies, web beacons, or local storage tags to display ads based on prior visits. Visitors can manage or disable third-party ad cookies and notification permissions through their browser settings.
             </p>
           </section>
 
