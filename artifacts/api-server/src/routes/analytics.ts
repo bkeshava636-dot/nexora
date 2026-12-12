@@ -10,6 +10,15 @@ const router: IRouter = Router();
 const TOTAL_VISITS_KEY = "total_site_visits";
 const BASELINE_SEED_VISITS = 0;
 
+// Filter out automated crawlers, headless browsers, uptime monitors, and ad-verification bots
+const BOT_UA_PATTERN =
+  /bot|crawl|spider|slurp|mediapartners|adsbot|bingpreview|facebookexternalhit|whatsapp|telegrambot|twitterbot|discordbot|linkedinbot|slackbot|headlesschrome|puppeteer|playwright|phantomjs|selenium|webdriver|curl\/|wget\/|python-requests|axios\/|node-fetch|go-http-client|uptimerobot|pingdom|betterstack|lighthouse|pagespeed|gtmetrix/i;
+
+function isAutomatedTraffic(userAgent: string | null): boolean {
+  if (!userAgent || userAgent.trim().length === 0) return true;
+  return BOT_UA_PATTERN.test(userAgent);
+}
+
 async function getStoredTotalVisits(): Promise<number> {
   try {
     let storedVal = 0;
@@ -122,6 +131,12 @@ router.post("/analytics/visit", async (req, res) => {
     const rawIp = req.ip || req.headers["x-forwarded-for"] || "";
     const ipHash = rawIp ? crypto.createHash("sha256").update(String(rawIp)).digest("hex").slice(0, 16) : null;
     const userAgent = req.headers["user-agent"] ? String(req.headers["user-agent"]).slice(0, 255) : null;
+
+    if (isAutomatedTraffic(userAgent)) {
+      const totalVisits = await getStoredTotalVisits();
+      res.json({ totalVisits, recorded: false });
+      return;
+    }
 
     const normalizedPath = String(path || "/").slice(0, 255);
     const validDevice = (deviceType === "mobile" || deviceType === "tablet") ? deviceType : "desktop";
