@@ -3,7 +3,7 @@ import { type FormEvent, type ReactNode, memo, useCallback, useEffect, useMemo, 
 import { Link, Redirect, Route, Switch, Router as WouterRouter, useLocation, useParams } from "wouter";
 import {
   AlertTriangle, ArrowLeft, ArrowRight, BarChart3, Bug, MessageSquare, MessageSquarePlus, BadgeCheck, BookOpen, Calendar, Check, CheckCircle2, ChevronDown, ChevronRight,
-  CircleAlert, Clock3, Download, ExternalLink, Eye, EyeOff, FileArchive, FileCheck, FileDown, FileText, FileUp, Filter, Flag, FolderOpen, GitBranch, GraduationCap, KeyRound, Layers3,
+  CircleAlert, ClipboardList, Clock3, Download, ExternalLink, Eye, EyeOff, FileArchive, FileCheck, FileDown, FileText, FileUp, Filter, Flag, FolderOpen, GitBranch, GraduationCap, KeyRound, Layers3,
   LayoutDashboard, LibraryBig, Link2, Loader2, Lock, LogOut, Menu, MoreHorizontal, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, ShoppingBag,
   RefreshCw, SlidersHorizontal, Sparkles, Trash2, Unlink, Upload, Mail, User, Users, X, Zap,
 } from "lucide-react";
@@ -17,6 +17,8 @@ import { MarketplacePage } from "@/components/marketplace-page";
 import { AdminMarketplace } from "@/components/admin-marketplace";
 import { FeatureAnnouncementBanner } from "@/components/feature-announcement-banner";
 import { AdminAdGuard } from "@/components/admin-ad-guard";
+import { ProceduresPage } from "@/components/procedures-page";
+import { AdminProcedures } from "@/components/admin-procedures";
 const AdminAnalytics = lazy(() => import("@/components/admin-analytics").then((m) => ({ default: m.AdminAnalytics })));
 import { AnalyticsTracker, setStudentAcademicContext } from "@/components/analytics-tracker";
 import { getAvailableExamYears, getPopularExamYears } from "@/lib/academic-years";
@@ -328,6 +330,12 @@ function Shell({ children }: { children: ReactNode }) {
           </Link>;
         })}
       </nav>
+      <div className="mt-6 px-2 micro-label text-[hsl(var(--sidebar-foreground)/.75)]">More</div>
+      <nav className="mt-2 space-y-1" aria-label="More navigation">
+        <Link href="/procedures" className={`focus-ring flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold transition-colors ${location.startsWith("/procedures") ? "bg-[hsl(var(--sidebar-primary))] text-[hsl(var(--sidebar-primary-foreground))]" : "text-[hsl(var(--sidebar-foreground)/.68)] hover:bg-[hsl(var(--sidebar-accent))] hover:text-[hsl(var(--sidebar-foreground))]"}`} data-testid="link-nav-procedures">
+          <ClipboardList size={17} /><span>Procedures</span>{location.startsWith("/procedures") && <ChevronRight size={15} className="ml-auto" />}
+        </Link>
+      </nav>
       <div className="mt-auto rounded-2xl border border-[hsl(var(--sidebar-border))] bg-[hsl(var(--sidebar-accent)/.55)] p-4">
         <div className="mb-3 flex h-8 w-8 items-center justify-center rounded-lg bg-[hsl(var(--accent))] text-[hsl(var(--accent-foreground))]"><Sparkles size={16} /></div>
         <p className="text-sm font-semibold">Have something useful?</p>
@@ -347,6 +355,8 @@ function Shell({ children }: { children: ReactNode }) {
       </header>
       {mobileOpen && <div className="absolute inset-x-0 top-[68px] z-20 border-b border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3 shadow-lg md:hidden">
         {nav.map(({ href, label, icon: Icon }) => <Link href={href} onClick={() => setMobileOpen(false)} key={href} className="focus-ring flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold hover:bg-[hsl(var(--muted))]" data-testid={`mobile-link-${label.toLowerCase().replaceAll(" ", "-")}`}><Icon size={17} />{label}</Link>)}
+        <div className="mt-2 mb-1 px-3 micro-label text-[hsl(var(--muted-foreground))]">More</div>
+        <Link href="/procedures" onClick={() => setMobileOpen(false)} className="focus-ring flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold hover:bg-[hsl(var(--muted))]" data-testid="mobile-link-procedures"><ClipboardList size={17} />Procedures</Link>
         <Link href="/admin" onClick={() => setMobileOpen(false)} className="focus-ring flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold hover:bg-[hsl(var(--muted))]" data-testid="mobile-link-admin"><ShieldCheck size={17} />Admin view</Link>
       </div>}
       <main className="nexora-main min-h-[calc(100dvh-68px)] flex flex-col justify-between">
@@ -3561,6 +3571,7 @@ function AdminLayout({ children }: { children: ReactNode }) {
     { href: "/admin/resources", label: "Resources", testId: "link-admin-resources" },
     { href: "/admin/pyqs", label: "PYQs", testId: "link-admin-pyqs" },
     { href: "/admin/quick-links", label: "Quick Links", testId: "link-admin-quick-links" },
+    { href: "/admin/procedures", label: "Procedures", testId: "link-admin-procedures" },
     { href: "/admin/reports", label: "Reports", testId: "link-admin-reports" },
     { href: "/admin/feedback", label: "Feedback", testId: "link-admin-feedback" },
     { href: "/admin/marketplace", label: "Campus Trade", testId: "link-admin-marketplace" },
@@ -12991,6 +13002,7 @@ function AppRouter() {
     <Route path="/marketplace"><MarketplacePage /></Route>
     <Route path="/bazaar"><MarketplacePage /></Route>
     <Route path="/quick-links"><QuickLinksPage /></Route>
+    <Route path="/procedures"><ProceduresPage /></Route>
     <Route path="/branch/:branchId"><BranchPage /></Route>
     <Route path="/subject/:subjectId"><SubjectPage /></Route>
     <Route path="/contribute"><ContributePage /></Route>
@@ -13007,6 +13019,7 @@ function AppRouter() {
     <Route path="/admin/resources"><RequireAdmin><AdminResources /></RequireAdmin></Route>
     <Route path="/admin/pyqs"><RequireAdmin><AdminLayout><AdminPyqs /></AdminLayout></RequireAdmin></Route>
     <Route path="/admin/quick-links"><RequireAdmin><AdminLayout><AdminQuickLinks /></AdminLayout></RequireAdmin></Route>
+    <Route path="/admin/procedures"><RequireAdmin><AdminLayout><AdminProcedures /></AdminLayout></RequireAdmin></Route>
     <Route path="/admin/reports"><RequireAdmin><AdminReports /></RequireAdmin></Route>
     <Route path="/admin/feedback"><RequireAdmin><AdminFeedback /></RequireAdmin></Route>
     <Route path="/admin/marketplace"><RequireAdmin><AdminLayout><AdminMarketplace /></AdminLayout></RequireAdmin></Route>
