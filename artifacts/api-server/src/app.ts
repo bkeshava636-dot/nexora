@@ -4,6 +4,7 @@ import cookieParser from "cookie-parser";
 import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
+import { invalidateAiCatalogCache } from "./lib/ai-cache";
 
 const app: Express = express();
 
@@ -70,6 +71,22 @@ app.use(
 app.use(cookieParser());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+// Automatically invalidate the AI assistant's catalog cache whenever any
+// site content is created, updated, or deleted via the API.
+app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE") {
+    const p = req.path || "";
+    if (!p.startsWith("/ai") && !p.startsWith("/analytics") && !p.startsWith("/auth") && !p.startsWith("/payments")) {
+      res.on("finish", () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          invalidateAiCatalogCache();
+        }
+      });
+    }
+  }
+  next();
+});
 
 app.use("/api", router);
 

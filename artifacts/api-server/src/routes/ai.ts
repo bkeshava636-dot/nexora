@@ -12,6 +12,7 @@ import {
   semesterQps,
   iaPapers,
   importantLinks,
+  marketplaceItems,
   type Branch,
   type Year,
   type Semester,
@@ -21,6 +22,13 @@ import {
   type IaPaper,
 } from "@workspace/db";
 import { logger } from "../lib/logger";
+import { getAiCacheVersion } from "../lib/ai-cache";
+import {
+  getProceduresSetting,
+  getFeatureBannerSetting,
+  type ProcedureItem,
+  type FeatureBannerConfig,
+} from "./settings";
 
 const router: IRouter = Router();
 
@@ -115,6 +123,7 @@ export interface EnrichedSubject extends Subject {
 
 interface CatalogCache {
   timestamp: number;
+  version: number;
   branches: Branch[];
   years: Year[];
   semesters: Semester[];
@@ -123,13 +132,28 @@ interface CatalogCache {
   semesterQps: SemesterQp[];
   iaPapers: IaPaper[];
   quickLinks: Array<typeof importantLinks.$inferSelect>;
+  procedures: ProcedureItem[];
+  featureBanner: FeatureBannerConfig;
+  marketplaceListings: Array<{
+    id: number;
+    title: string;
+    category: string;
+    price: number;
+    condition: string;
+    campusLocation: string;
+  }>;
 }
 
 let catalogCache: CatalogCache | null = null;
 
 async function getCachedCatalog(): Promise<CatalogCache> {
   const now = Date.now();
-  if (catalogCache && now - catalogCache.timestamp < 60000) {
+  const currentVersion = getAiCacheVersion();
+  if (
+    catalogCache &&
+    catalogCache.version === currentVersion &&
+    now - catalogCache.timestamp < 60000
+  ) {
     return catalogCache;
   }
 
@@ -143,6 +167,9 @@ async function getCachedCatalog(): Promise<CatalogCache> {
     allSemesterQps,
     allIaPapers,
     allQuickLinks,
+    allProcedures,
+    currentFeatureBanner,
+    activeMarketplace,
   ] = await Promise.all([
     db.select().from(branches).where(eq(branches.isActive, true)).orderBy(asc(branches.displayOrder)),
     db.select().from(years).orderBy(asc(years.displayOrder)),
@@ -153,6 +180,21 @@ async function getCachedCatalog(): Promise<CatalogCache> {
     db.select().from(semesterQps).where(eq(semesterQps.isPublished, true)).orderBy(asc(semesterQps.id)),
     db.select().from(iaPapers).where(eq(iaPapers.isPublished, true)).orderBy(asc(iaPapers.id)),
     db.select().from(importantLinks).where(eq(importantLinks.isActive, true)).orderBy(asc(importantLinks.displayOrder)),
+    getProceduresSetting().catch(() => [] as ProcedureItem[]),
+    getFeatureBannerSetting().catch(() => ({ enabled: false, title: "", message: "", badge: "", linkText: "", linkUrl: "" })),
+    db
+      .select({
+        id: marketplaceItems.id,
+        title: marketplaceItems.title,
+        category: marketplaceItems.category,
+        price: marketplaceItems.price,
+        condition: marketplaceItems.condition,
+        campusLocation: marketplaceItems.campusLocation,
+      })
+      .from(marketplaceItems)
+      .where(eq(marketplaceItems.status, "active"))
+      .limit(50)
+      .catch(() => []),
   ]);
 
   const branchMap = new Map<number, Branch>();
@@ -208,6 +250,7 @@ async function getCachedCatalog(): Promise<CatalogCache> {
 
   catalogCache = {
     timestamp: now,
+    version: currentVersion,
     branches: allBranches,
     years: allYears,
     semesters: allSemesters,
@@ -216,9 +259,53 @@ async function getCachedCatalog(): Promise<CatalogCache> {
     semesterQps: allSemesterQps as unknown as SemesterQp[],
     iaPapers: allIaPapers as unknown as IaPaper[],
     quickLinks: allQuickLinks,
+    procedures: allProcedures,
+    featureBanner: currentFeatureBanner,
+    marketplaceListings: activeMarketplace,
   };
 
   return catalogCache;
+}
+
+function buildLiveSiteContext(catalog: CatalogCache): string {
+  const lines: string[] = [
+    `LIVE SITE SNAPSHOT (auto-refreshed from database):`,
+    `- Active Branches: ${catalog.branches.map((b) => b.shortName).join(", ") || "None"}`,
+    `- Total Subjects: ${catalog.subjects.length} | Verified Study Resources: ${catalog.resources.length} | Published Semester QPs: ${catalog.semesterQps.length} | Published IA Papers: ${catalog.iaPapers.length}`,
+  ];
+
+  if (catalog.featureBanner?.enabled && catalog.featureBanner.title) {
+    lines.push(
+      `- Active Announcement Banner: "${catalog.featureBanner.title}" — ${catalog.featureBanner.message} (link: ${catalog.featureBanner.linkUrl})`
+    );
+  }
+
+  if (catalog.procedures.length > 0) {
+    lines.push(`\nCAMPUS PROCEDURES (available at /procedures):`);
+    for (const p of catalog.procedures.slice(0, 12)) {
+      lines.push(`Procedure: ${p.title}${p.badge ? ` [${p.badge}]` : ""}`);
+      if (p.subtitle) lines.push(`  Summary: ${p.subtitle}`);
+      p.steps.forEach((s, i) => {
+        lines.push(`  ${i + 1}. ${s.title}${s.details ? ` — ${s.details.replace(/\n+/g, " | ")}` : ""}`);
+      });
+    }
+  }
+
+  if (catalog.quickLinks.length > 0) {
+    lines.push(`\nQUICK LINKS (available at /quick-links):`);
+    for (const q of catalog.quickLinks.slice(0, 15)) {
+      lines.push(`- ${q.title}: ${q.url}`);
+    }
+  }
+
+  if (catalog.marketplaceListings.length > 0) {
+    lines.push(`\nCAMPUS TRADE ACTIVE LISTINGS (available at /marketplace, ${catalog.marketplaceListings.length} shown):`);
+    for (const item of catalog.marketplaceListings.slice(0, 20)) {
+      lines.push(`- ${item.title} (₹${item.price}, ${item.category}, ${item.condition}, pickup: ${item.campusLocation})`);
+    }
+  }
+
+  return lines.join("\n");
 }
 
 // ============================================================================
@@ -1827,15 +1914,89 @@ router.post("/ai/chat", async (req: Request, res: Response) => {
     }
 
     // ------------------------------------------------------------------------
+    // ROUTE 4.5: Live Procedures (auto-matches any current or future procedure)
+    // ------------------------------------------------------------------------
+    if (catalog.procedures.length > 0) {
+      const asksProcedureGeneric = /\b(procedure|procedures|checklist|counter\s*1|exam\s*fee|higher\s*semester\s*admission|admission\s*procedure|how\s+to\s+pay\s+exam\s+fee)\b/i.test(normQuery);
+      const matchedProcedure = catalog.procedures.find((p) => {
+        const cleanTitle = p.title.toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim();
+        if (cleanTitle && normQuery.includes(cleanTitle)) return true;
+        const titleWords = cleanTitle
+          .split(/\s+/)
+          .filter((w) => w.length >= 4 && !["procedure", "step", "guide", "with", "from", "that", "this"].includes(w));
+        const hits = titleWords.filter((w) => normQuery.includes(w)).length;
+        return hits >= 2 || (asksProcedureGeneric && hits >= 1);
+      });
+
+      if (matchedProcedure) {
+        const stepsText = matchedProcedure.steps
+          .map((s, i) => `**${i + 1}. ${s.title}**${s.details ? `\n${s.details}` : ""}`)
+          .join("\n\n");
+        const payload: ChatResponsePayload = {
+          reply: `📋 **${matchedProcedure.title}**${matchedProcedure.subtitle ? `\n*${matchedProcedure.subtitle}*` : ""}\n\n${stepsText}`,
+          actionCard: {
+            type: "link",
+            title: matchedProcedure.title,
+            subtitle: `${matchedProcedure.steps.length} steps • Updated live from Procedures`,
+            badge: matchedProcedure.badge || "Procedure",
+            targetUrl: "/procedures",
+            buttonText: "Open Procedures Page ➔",
+          },
+          quickReplies: catalog.procedures
+            .filter((p) => p.id !== matchedProcedure.id)
+            .slice(0, 3)
+            .map((p) => ({ label: p.title.slice(0, 30), value: `${p.title.toLowerCase()}` })),
+          updatedContextState: {
+            branch: activeBranch || contextState?.branch,
+            semester: contextState?.semester,
+          },
+          source: "catalog_search",
+        };
+        return res.json(payload);
+      }
+
+      if (asksProcedureGeneric) {
+        const listText = catalog.procedures
+          .map((p, i) => `${i + 1}. **${p.title}** (${p.steps.length} steps)`)
+          .join("\n");
+        const payload: ChatResponsePayload = {
+          reply: `📋 Here are the current campus procedures available on Nexora:\n\n${listText}\n\nTap one below or open the **Procedures** page for the full step-by-step checklists.`,
+          actionCard: {
+            type: "link",
+            title: "Campus Procedures & Checklists",
+            subtitle: `${catalog.procedures.length} live procedures • Under Study Desk → More`,
+            badge: "Procedures",
+            targetUrl: "/procedures",
+            buttonText: "View All Procedures ➔",
+          },
+          quickReplies: catalog.procedures.slice(0, 4).map((p) => ({
+            label: p.title.slice(0, 28),
+            value: p.title.toLowerCase(),
+          })),
+          updatedContextState: {
+            branch: activeBranch || contextState?.branch,
+            semester: contextState?.semester,
+          },
+          source: "catalog_search",
+        };
+        return res.json(payload);
+      }
+    }
+
+    // ------------------------------------------------------------------------
     // ROUTE 5: Check Free Google Gemini LLM (If GEMINI_API_KEY configured)
     // ------------------------------------------------------------------------
+    const liveSiteContext = buildLiveSiteContext(catalog);
     const systemPrompt = `You are Nexora AI Study Assistant, a friendly, intelligent academic tutor and guide for college engineering students at Ballari Institute of Technology and Management (BITM).
-Your goal is to explain difficult academic concepts simply, provide clean code snippets with step-by-step explanations, help prepare for semester exams, and guide students to resources.
+Your goal is to explain difficult academic concepts simply, provide clean code snippets with step-by-step explanations, help prepare for semester exams, and guide students to resources and campus procedures.
 Rules:
 - Be clear, direct, and encouraging. Answer the question first.
 - Use GitHub markdown with bold headers, bullet lists, and fenced code blocks.
 - If asked for code, provide clean, idiomatic code with brief explanation and edge cases.
-- Never invent fake URLs or fake exam dates. Mention that official syllabus notes are in the Nexora Library.`;
+- Use the LIVE SITE SNAPSHOT below as the authoritative source of truth for Nexora's current procedures, quick links, announcements, Campus Trade listings, and counts.
+- Never invent fake URLs or fake exam dates. Mention that official syllabus notes are in the Nexora Library.
+
+${liveSiteContext}`;
 
     const llmResult = await callExternalLlm(rawQuery, history, systemPrompt);
     res.setHeader("X-AI-Provider-Status", llmResult.status);
