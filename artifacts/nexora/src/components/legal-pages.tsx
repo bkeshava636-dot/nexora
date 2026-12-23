@@ -64,9 +64,9 @@ export function PrivacyPage() {
           </section>
 
           <section>
-            <h2 className="text-base font-bold text-[hsl(var(--foreground))] mb-2">3. Cookies and Advertising</h2>
+            <h2 className="text-base font-bold text-[hsl(var(--foreground))] mb-2">3. Cookies</h2>
             <p>
-              Nexora uses standard first-party session cookies necessary for website navigation and CSRF security. Third-party advertising services (Monetag) are included to help offset server and database hosting costs. Third-party vendors use cookies, web beacons, or local storage tags to display ads based on prior visits. Visitors can manage or disable third-party ad cookies and notification permissions through their browser settings.
+              Nexora uses standard first-party session cookies and local browser storage necessary for website navigation, theme preferences, and CSRF security. Visitors can manage or clear cookies at any time through their browser settings.
             </p>
           </section>
 
