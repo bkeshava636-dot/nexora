@@ -215,7 +215,40 @@ export async function ensureTables(): Promise<void> {
       `CREATE INDEX IF NOT EXISTS "marketplace_items_status_idx" ON "marketplace_items" ("status");`,
       `CREATE INDEX IF NOT EXISTS "marketplace_items_branch_idx" ON "marketplace_items" ("branch");`,
       `CREATE INDEX IF NOT EXISTS "marketplace_items_created_at_idx" ON "marketplace_items" ("created_at");`,
-      `ALTER TABLE "marketplace_items" ADD COLUMN IF NOT EXISTS "seller_instagram" text;`
+      `ALTER TABLE "marketplace_items" ADD COLUMN IF NOT EXISTS "seller_instagram" text;`,
+      `CREATE TABLE IF NOT EXISTS "subject_code_aliases" (
+        "id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY,
+        "subject_id" integer NOT NULL REFERENCES "subjects"("id") ON DELETE CASCADE,
+        "course_code" text NOT NULL UNIQUE,
+        "scheme" text,
+        "source" text NOT NULL DEFAULT 'admin',
+        "created_at" timestamp with time zone NOT NULL DEFAULT now()
+      );`,
+      `CREATE INDEX IF NOT EXISTS "subject_code_aliases_subject_id_idx" ON "subject_code_aliases" ("subject_id");`,
+      `ALTER TABLE "subject_code_aliases" ENABLE ROW LEVEL SECURITY;`,
+      `CREATE TABLE IF NOT EXISTS "qp_import_queue" (
+        "id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY,
+        "source_semester_qp_id" integer REFERENCES "semester_qps"("id") ON DELETE SET NULL,
+        "file_name" text NOT NULL,
+        "sha256" text NOT NULL UNIQUE,
+        "detected_code" text,
+        "detected_title" text,
+        "detected_semester" text,
+        "detected_exam_session" text,
+        "suggested_subject_id" integer REFERENCES "subjects"("id") ON DELETE SET NULL,
+        "alternative_suggestions" jsonb NOT NULL DEFAULT '[]'::jsonb,
+        "confidence" numeric(4,3) NOT NULL DEFAULT 0.000,
+        "match_reason" text NOT NULL DEFAULT 'Unmatched',
+        "google_drive_url" text,
+        "status" text NOT NULL DEFAULT 'pending',
+        "published_resource_id" integer,
+        "created_at" timestamp with time zone NOT NULL DEFAULT now(),
+        "updated_at" timestamp with time zone NOT NULL DEFAULT now()
+      );`,
+      `CREATE INDEX IF NOT EXISTS "qp_import_queue_status_idx" ON "qp_import_queue" ("status");`,
+      `CREATE INDEX IF NOT EXISTS "qp_import_queue_confidence_idx" ON "qp_import_queue" ("confidence");`,
+      `CREATE INDEX IF NOT EXISTS "qp_import_queue_source_qp_idx" ON "qp_import_queue" ("source_semester_qp_id");`,
+      `ALTER TABLE "qp_import_queue" ENABLE ROW LEVEL SECURITY;`
     ];
 
     for (const q of ddlQueries) {

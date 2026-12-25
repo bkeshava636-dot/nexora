@@ -1,0 +1,374 @@
+import { Router, type IRouter } from "express";
+import { and, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import {
+  branches,
+  db,
+  ensureTables,
+  qpImportQueue,
+  resourceSubjects,
+  resources,
+  semesters,
+  subjectCodeAliases,
+  subjects,
+  years,
+} from "@workspace/db";
+import { requireAdmin } from "../middlewares/auth";
+import { handleDbError } from "../lib/db-errors";
+import { logger } from "../lib/logger";
+
+const router: IRouter = Router();
+
+function normalizeSubjectName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function extractSemKey(name: string): string {
+  const n = name.toLowerCase();
+  if (n.includes("c cycle") || n.includes("c-cycle") || n.includes("chem")) return "1";
+  if (n.includes("p cycle") || n.includes("p-cycle") || n.includes("phy")) return "2";
+  const m = n.match(/([1-8])/);
+  return m ? m[1] : n.trim();
+}
+
+/**
+ * Builds a clean resource title WITHOUT scheme codes (per user preference).
+ * Example: "Data Structures and Applications — Jan 2024"
+ */
+function buildCleanPyqTitle(subjectName: string, examSession?: string | null): string {
+  const cleanSession = examSession?.trim();
+  if (cleanSession) {
+    return `${subjectName} — ${cleanSession}`;
+  }
+  return `${subjectName} Question Paper`;
+}
+
+/**
+ * Finds other subject IDs that represent the exact same common subject across
+ * multiple branches in the same semester. If the subject is branch-specific,
+ * returns an empty array so it is NOT linked to unrelated branches.
+ */
+async function findCommonBranchSubjectIds(primarySubjectId: number): Promise<number[]> {
+  const [allSubjects, allSemesters, allYears, allBranches] = await Promise.all([
+    db.select().from(subjects),
+    db.select().from(semesters),
+    db.select().from(years),
+    db.select().from(branches).where(eq(branches.isActive, true)),
+  ]);
+
+  const branchSet = new Set(allBranches.map((b) => b.id));
+  const yearMap = new Map(allYears.map((y) => [y.id, y]));
+  const semMap = new Map(allSemesters.map((s) => [s.id, s]));
+
+  const primary = allSubjects.find((s) => s.id === primarySubjectId);
+  if (!primary) return [];
+
+  const primarySem = semMap.get(primary.semesterId);
+  if (!primarySem) return [];
+
+  const targetName = normalizeSubjectName(primary.name);
+  const targetSemKey = extractSemKey(primarySem.name);
+  const primaryYear = yearMap.get(primarySem.yearId);
+  const primaryBranchId = primaryYear?.branchId;
+
+  const matchedIds: number[] = [];
+  const seenBranches = new Set<number>();
+  if (primaryBranchId) seenBranches.add(primaryBranchId);
+
+  for (const s of allSubjects) {
+    if (s.id === primarySubjectId) continue;
+    const sSem = semMap.get(s.semesterId);
+    if (!sSem) continue;
+    const sYear = yearMap.get(sSem.yearId);
+    if (!sYear || !branchSet.has(sYear.branchId)) continue;
+    if (extractSemKey(sSem.name) !== targetSemKey) continue;
+    if (normalizeSubjectName(s.name) !== targetName) continue;
+    if (seenBranches.has(sYear.branchId)) continue;
+
+    seenBranches.add(sYear.branchId);
+    matchedIds.push(s.id);
+  }
+
+  // Only auto-link when it is genuinely shared with at least one other branch
+  return matchedIds;
+}
+
+async function approveQueueItem(
+  itemId: number,
+  overrideSubjectId?: number,
+  overrideDriveUrl?: string,
+  overrideTitle?: string,
+) {
+  const [item] = await db.select().from(qpImportQueue).where(eq(qpImportQueue.id, itemId));
+  if (!item) {
+    return { error: "not_found" as const, message: "Queue item not found." };
+  }
+  if (item.status === "approved") {
+    return { error: "already_approved" as const, message: "Item is already approved." };
+  }
+
+  const subjectId = overrideSubjectId ?? item.suggestedSubjectId;
+  if (!subjectId) {
+    return { error: "missing_subject" as const, message: "Please select a subject before approving." };
+  }
+
+  const googleDriveUrl = (overrideDriveUrl ?? item.googleDriveUrl ?? "").trim();
+  if (!googleDriveUrl) {
+    return {
+      error: "missing_url" as const,
+      message: "Google Drive URL is required before publishing this PYQ.",
+    };
+  }
+
+  const [subject] = await db.select().from(subjects).where(eq(subjects.id, subjectId));
+  if (!subject) {
+    return { error: "invalid_subject" as const, message: "Selected subject does not exist." };
+  }
+
+  const commonSubjectIds = await findCommonBranchSubjectIds(subjectId);
+  const allLinkedSubjectIds = [subjectId, ...commonSubjectIds];
+  const title = (overrideTitle?.trim() || buildCleanPyqTitle(subject.name, item.detectedExamSession)).slice(0, 200);
+
+  const created = await db.transaction(async (tx) => {
+    const [resource] = await tx
+      .insert(resources)
+      .values({
+        subjectId,
+        title,
+        description:
+          commonSubjectIds.length > 0
+            ? `Official semester question paper (linked across ${allLinkedSubjectIds.length} common branches).`
+            : "Official semester question paper.",
+        resourceType: "Previous year paper",
+        googleDriveUrl,
+        isVerified: true,
+        isFeatured: false,
+      })
+      .returning();
+
+    for (const sid of allLinkedSubjectIds) {
+      await tx
+        .insert(resourceSubjects)
+        .values({ resourceId: resource.id, subjectId: sid })
+        .onConflictDoNothing();
+    }
+
+    // Learn course code mapping for future ZIP extractions
+    if (item.detectedCode && item.detectedCode.trim().length >= 4) {
+      const normalizedCode = item.detectedCode.trim().toUpperCase();
+      await tx
+        .insert(subjectCodeAliases)
+        .values({
+          subjectId,
+          courseCode: normalizedCode,
+          source: "admin",
+        })
+        .onConflictDoUpdate({
+          target: subjectCodeAliases.courseCode,
+          set: { subjectId, source: "admin" },
+        });
+    }
+
+    await tx
+      .update(qpImportQueue)
+      .set({
+        status: "approved",
+        suggestedSubjectId: subjectId,
+        googleDriveUrl,
+        publishedResourceId: resource.id,
+        updatedAt: new Date(),
+      })
+      .where(eq(qpImportQueue.id, itemId));
+
+    return resource;
+  });
+
+  return {
+    resource: created,
+    linkedSubjectIds: allLinkedSubjectIds,
+    commonBranchesLinked: commonSubjectIds.length,
+  };
+}
+
+// GET /api/admin/qp-import
+router.get("/admin/qp-import", requireAdmin, async (req, res) => {
+  try {
+    const status = typeof req.query.status === "string" ? req.query.status : "pending";
+    const tier = typeof req.query.tier === "string" ? req.query.tier : "all";
+
+    const conditions = [];
+    if (status && status !== "all") {
+      conditions.push(eq(qpImportQueue.status, status));
+    }
+    if (tier === "high") {
+      conditions.push(gte(qpImportQueue.confidence, "0.900"));
+    } else if (tier === "medium") {
+      conditions.push(and(gte(qpImportQueue.confidence, "0.650"), lt(qpImportQueue.confidence, "0.900")));
+    } else if (tier === "low") {
+      conditions.push(lt(qpImportQueue.confidence, "0.650"));
+    }
+
+    const where = conditions.length > 0 ? and(...conditions) : undefined;
+    const rows = await db
+      .select()
+      .from(qpImportQueue)
+      .where(where)
+      .orderBy(desc(qpImportQueue.confidence), desc(qpImportQueue.createdAt))
+      .limit(200);
+
+    const [countRows] = await db
+      .select({
+        pending: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending')::int`,
+        high: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} >= 0.900)::int`,
+        medium: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} >= 0.650 and ${qpImportQueue.confidence} < 0.900)::int`,
+        low: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} < 0.650)::int`,
+        approved: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'approved')::int`,
+        skipped: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'skipped')::int`,
+      })
+      .from(qpImportQueue);
+
+    res.json({
+      items: rows,
+      counts: countRows || { pending: 0, high: 0, medium: 0, low: 0, approved: 0, skipped: 0 },
+    });
+  } catch (err: unknown) {
+    const pgErr = (err as { cause?: { code?: string }; code?: string })?.cause || (err as { code?: string });
+    if (pgErr?.code === "42P01") {
+      await ensureTables();
+      res.json({
+        items: [],
+        counts: { pending: 0, high: 0, medium: 0, low: 0, approved: 0, skipped: 0 },
+      });
+      return;
+    }
+    if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// POST /api/admin/qp-import/:id/approve
+router.post("/admin/qp-import/:id/approve", requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "invalid_request", message: "Invalid queue item id." });
+    return;
+  }
+
+  try {
+    const result = await approveQueueItem(
+      id,
+      req.body?.subjectId ? Number(req.body.subjectId) : undefined,
+      typeof req.body?.googleDriveUrl === "string" ? req.body.googleDriveUrl : undefined,
+      typeof req.body?.title === "string" ? req.body.title : undefined,
+    );
+
+    if ("error" in result) {
+      const code = result.error === "not_found" ? 404 : 400;
+      res.status(code).json(result);
+      return;
+    }
+
+    res.json(result);
+  } catch (err) {
+    logger.error({ err, id }, "Failed to approve QP import item");
+    if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// POST /api/admin/qp-import/bulk-approve
+router.post("/admin/qp-import/bulk-approve", requireAdmin, async (req, res) => {
+  const ids = Array.isArray(req.body?.ids)
+    ? req.body.ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : [];
+
+  if (ids.length === 0) {
+    res.status(400).json({ error: "invalid_request", message: "Provide at least one item id." });
+    return;
+  }
+
+  const approved: number[] = [];
+  const failed: Array<{ id: number; message: string }> = [];
+
+  for (const id of ids.slice(0, 100)) {
+    try {
+      const result = await approveQueueItem(id);
+      if ("error" in result) {
+        failed.push({ id, message: result.message });
+      } else {
+        approved.push(id);
+      }
+    } catch (err) {
+      failed.push({ id, message: (err as Error).message || "Unexpected error" });
+    }
+  }
+
+  res.json({ approvedCount: approved.length, approved, failed });
+});
+
+// POST /api/admin/qp-import/:id/skip
+router.post("/admin/qp-import/:id/skip", requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "invalid_request", message: "Invalid queue item id." });
+    return;
+  }
+
+  try {
+    const [updated] = await db
+      .update(qpImportQueue)
+      .set({ status: "skipped", updatedAt: new Date() })
+      .where(eq(qpImportQueue.id, id))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: "not_found", message: "Queue item not found." });
+      return;
+    }
+
+    res.json(updated);
+  } catch (err) {
+    if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// GET /api/admin/subject-code-aliases
+router.get("/admin/subject-code-aliases", requireAdmin, async (_req, res) => {
+  try {
+    const aliases = await db
+      .select()
+      .from(subjectCodeAliases)
+      .orderBy(desc(subjectCodeAliases.createdAt));
+
+    const subjectIds = [...new Set(aliases.map((a) => a.subjectId))];
+    const subjectRows =
+      subjectIds.length > 0
+        ? await db.select().from(subjects).where(inArray(subjects.id, subjectIds))
+        : [];
+    const subjectNameMap = new Map(subjectRows.map((s) => [s.id, s.name]));
+
+    res.json(
+      aliases.map((a) => ({
+        ...a,
+        subjectName: subjectNameMap.get(a.subjectId) || `Subject #${a.subjectId}`,
+      })),
+    );
+  } catch (err) {
+    if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// DELETE /api/admin/subject-code-aliases/:id
+router.delete("/admin/subject-code-aliases/:id", requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "invalid_request", message: "Invalid alias id." });
+    return;
+  }
+
+  try {
+    await db.delete(subjectCodeAliases).where(eq(subjectCodeAliases.id, id));
+    res.status(204).end();
+  } catch (err) {
+    if (!handleDbError(err, res)) throw err;
+  }
+});
+
+export default router;

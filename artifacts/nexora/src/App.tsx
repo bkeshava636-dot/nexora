@@ -17,6 +17,7 @@ import { AdminMarketplace } from "@/components/admin-marketplace";
 import { FeatureAnnouncementBanner } from "@/components/feature-announcement-banner";
 import { ProceduresPage } from "@/components/procedures-page";
 import { AdminProcedures } from "@/components/admin-procedures";
+import { AdminQpImport } from "@/components/admin-qp-import";
 import { PwaInstallPrompt } from "@/components/pwa-install-prompt";
 import { usePwaInstall } from "@/hooks/use-pwa-install";
 const AdminAnalytics = lazy(() => import("@/components/admin-analytics").then((m) => ({ default: m.AdminAnalytics })));
@@ -3584,6 +3585,7 @@ function AdminLayout({ children }: { children: ReactNode }) {
     { href: "/admin/submissions", label: "Submissions", testId: "link-admin-submissions" },
     { href: "/admin/resources", label: "Resources", testId: "link-admin-resources" },
     { href: "/admin/pyqs", label: "PYQs", testId: "link-admin-pyqs" },
+    { href: "/admin/pyq-import", label: "PYQ Import", testId: "link-admin-pyq-import" },
     { href: "/admin/quick-links", label: "Quick Links", testId: "link-admin-quick-links" },
     { href: "/admin/procedures", label: "Procedures", testId: "link-admin-procedures" },
     { href: "/admin/reports", label: "Reports", testId: "link-admin-reports" },
@@ -13032,6 +13034,7 @@ function AppRouter() {
     <Route path="/admin/submissions"><RequireAdmin><AdminSubmissions /></RequireAdmin></Route>
     <Route path="/admin/resources"><RequireAdmin><AdminResources /></RequireAdmin></Route>
     <Route path="/admin/pyqs"><RequireAdmin><AdminLayout><AdminPyqs /></AdminLayout></RequireAdmin></Route>
+    <Route path="/admin/pyq-import"><RequireAdmin><AdminLayout><AdminQpImport /></AdminLayout></RequireAdmin></Route>
     <Route path="/admin/quick-links"><RequireAdmin><AdminLayout><AdminQuickLinks /></AdminLayout></RequireAdmin></Route>
     <Route path="/admin/procedures"><RequireAdmin><AdminLayout><AdminProcedures /></AdminLayout></RequireAdmin></Route>
     <Route path="/admin/reports"><RequireAdmin><AdminReports /></RequireAdmin></Route>

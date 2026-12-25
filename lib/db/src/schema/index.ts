@@ -16,3 +16,4 @@ export * from "./important-links";
 export * from "./resource-subjects";
 export * from "./analytics";
 export * from "./marketplace";
+export * from "./qp-extraction";
