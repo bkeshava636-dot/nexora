@@ -118,7 +118,7 @@ export function BuyMePaneerFooter() {
         data-testid="footer-buy-me-paneer"
       >
         {/* Upper Tier: Centered Editorial Footer Copy */}
-        <div className="relative z-10 mx-auto flex w-full max-w-2xl flex-col items-center px-6 pt-10 pb-2 text-center sm:pt-12">
+        <div className="relative z-20 mx-auto flex w-full max-w-2xl flex-col items-center px-6 pt-10 pb-6 text-center sm:pt-12 sm:pb-8">
           <p className="max-w-md text-sm font-medium leading-relaxed text-[hsl(var(--foreground)/.9)] sm:text-[15px]">
             Found Nexora useful? You can buy me some paneer as a little thank you.{" "}
             <span role="img" aria-label="heart">❤️</span>
@@ -175,7 +175,7 @@ export function BuyMePaneerFooter() {
         </div>
 
         {/* Lower Tier: Full-Bleed Cobalt-Blue Etched Campus Panorama */}
-        <div className="relative -mt-6 w-full select-none overflow-hidden sm:-mt-14 md:-mt-20">
+        <div className="relative z-0 w-full select-none overflow-hidden">
           <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-16 bg-gradient-to-b from-[hsl(var(--background))] to-transparent sm:h-24" />
           <img
             src="/images/campus_panorama.jpg"
