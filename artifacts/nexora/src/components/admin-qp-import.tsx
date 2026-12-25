@@ -57,16 +57,69 @@ interface SubjectRow {
   semesterId: number;
 }
 
+interface ZipSourceRow {
+  id: number;
+  title: string;
+  examYear: string;
+  semester: string;
+  department: string;
+  downloadUrl: string;
+  queuedCount: number;
+}
+
+interface ScanZipResult {
+  zipId: number;
+  title: string;
+  pdfsFound: number;
+  queuedNew: number;
+  skippedDuplicate: number;
+  highConfidence: number;
+  needsCheck: number;
+  unmatched: number;
+  uploadedToDrive: number;
+  uploadErrors: string[];
+}
+
 type TabKey = "high" | "medium" | "low" | "approved" | "skipped";
 
 export function AdminQpImport() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<TabKey>("high");
+  const [selectedZipId, setSelectedZipId] = useState<string>("");
+  const [uploadToDrive, setUploadToDrive] = useState<boolean>(true);
   const [subjectOverrides, setSubjectOverrides] = useState<Record<number, number>>({});
   const [urlOverrides, setUrlOverrides] = useState<Record<number, string>>({});
 
   const statusParam = activeTab === "approved" || activeTab === "skipped" ? activeTab : "pending";
   const tierParam = activeTab === "high" || activeTab === "medium" || activeTab === "low" ? activeTab : "all";
+
+  const { data: zipSources = [] } = useQuery<ZipSourceRow[]>({
+    queryKey: ["/api/admin/qp-import/zips"],
+    queryFn: () => customFetch<ZipSourceRow[]>("/api/admin/qp-import/zips"),
+  });
+
+  const scanZipMutation = useMutation({
+    mutationFn: ({ semesterQpId, uploadToDrive }: { semesterQpId: number; uploadToDrive: boolean }) =>
+      customFetch<ScanZipResult>("/api/admin/qp-import/scan-zip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ semesterQpId, uploadToDrive }),
+      }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
+      if (res.highConfidence > 0) setActiveTab("high");
+      else if (res.needsCheck > 0) setActiveTab("medium");
+      else setActiveTab("low");
+      toast({
+        title: `Scanned ${res.pdfsFound} PDF(s) from ZIP`,
+        description: `Queued ${res.queuedNew} new (${res.highConfidence} high, ${res.needsCheck} check, ${res.unmatched} unmatched) • ${res.skippedDuplicate} duplicates skipped${uploadToDrive ? ` • ${res.uploadedToDrive} uploaded to Drive` : ""}.`,
+      });
+    },
+    onError: (err: Error) => {
+      toast({ title: "ZIP Scan Failed", description: err.message, variant: "destructive" });
+    },
+  });
 
   const { data, isLoading } = useQuery<QpImportResponse>({
     queryKey: ["/api/admin/qp-import", statusParam, tierParam],
@@ -186,6 +239,69 @@ export function AdminQpImport() {
             Approve All Ready ({bulkEligibleIds.length})
           </button>
         )}
+      </div>
+
+      {/* One-Click Server ZIP Scanner */}
+      <div className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 sm:p-5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
+          <div className="flex-1">
+            <label className="mb-1.5 block text-xs font-bold text-[hsl(var(--foreground))]">
+              Select Official SEM ZIP to Extract &amp; Match
+            </label>
+            <select
+              value={selectedZipId}
+              onChange={(e) => setSelectedZipId(e.target.value)}
+              className="input-style h-10 w-full text-xs"
+              data-testid="select-qp-import-zip"
+            >
+              <option value="">Choose a ZIP archive...</option>
+              {zipSources.map((z) => (
+                <option key={z.id} value={String(z.id)}>
+                  {z.title} ({z.examYear} · {z.semester} · {z.department})
+                  {z.queuedCount > 0 ? ` — ${z.queuedCount} queued` : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-3 text-xs font-semibold text-[hsl(var(--foreground))]">
+            <input
+              type="checkbox"
+              checked={uploadToDrive}
+              onChange={(e) => setUploadToDrive(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[hsl(var(--primary))]"
+            />
+            Upload PDFs to Google Drive
+          </label>
+
+          <button
+            type="button"
+            disabled={!selectedZipId || scanZipMutation.isPending}
+            onClick={() =>
+              scanZipMutation.mutate({
+                semesterQpId: Number(selectedZipId),
+                uploadToDrive,
+              })
+            }
+            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-[hsl(var(--primary))] px-5 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            data-testid="button-scan-qp-zip"
+          >
+            {scanZipMutation.isPending ? (
+              <>
+                <Loader2 size={14} className="animate-spin" />
+                Scanning ZIP...
+              </>
+            ) : (
+              <>
+                <FileArchive size={14} />
+                Scan ZIP
+              </>
+            )}
+          </button>
+        </div>
+        <p className="mt-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+          Processes 1 ZIP at a time directly on the server: reads the printed Subject Title inside each PDF (with Gemini Vision OCR fallback for scanned PDFs), skips duplicates automatically, and queues papers for review below.
+        </p>
       </div>
 
       <div className="flex flex-wrap gap-2">

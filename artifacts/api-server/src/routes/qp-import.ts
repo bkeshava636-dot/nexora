@@ -7,6 +7,7 @@ import {
   qpImportQueue,
   resourceSubjects,
   resources,
+  semesterQps,
   semesters,
   subjectCodeAliases,
   subjects,
@@ -15,8 +16,21 @@ import {
 import { requireAdmin } from "../middlewares/auth";
 import { handleDbError } from "../lib/db-errors";
 import { logger } from "../lib/logger";
+import {
+  MAX_ZIP_BYTES,
+  extractCourseCode,
+  extractExamSession,
+  extractPdfEntriesFromZip,
+  extractPdfHeader,
+  extractPdfHeaderWithGemini,
+  extractSemNum,
+  isReadableTitle,
+  matchSubjectByTitle,
+  uploadPdfToGoogleDrive,
+} from "../lib/qp-zip-scanner";
 
 const router: IRouter = Router();
+let isScanningZip = false;
 
 function normalizeSubjectName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
@@ -326,6 +340,203 @@ router.post("/admin/qp-import/:id/skip", requireAdmin, async (req, res) => {
     res.json(updated);
   } catch (err) {
     if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// GET /api/admin/qp-import/zips (Lists official ZIP files available to scan)
+router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
+  try {
+    await ensureTables();
+    const [zips, queueCounts] = await Promise.all([
+      db
+        .select()
+        .from(semesterQps)
+        .where(eq(semesterQps.resourceType, "zip"))
+        .orderBy(desc(semesterQps.examYear), desc(semesterQps.id)),
+      db
+        .select({
+          sourceSemesterQpId: qpImportQueue.sourceSemesterQpId,
+          count: sql<number>`count(*)::int`,
+        })
+        .from(qpImportQueue)
+        .groupBy(qpImportQueue.sourceSemesterQpId),
+    ]);
+
+    const countMap = new Map<number, number>();
+    for (const row of queueCounts) {
+      if (row.sourceSemesterQpId) countMap.set(row.sourceSemesterQpId, Number(row.count || 0));
+    }
+
+    res.json(
+      zips.map((z) => ({
+        id: z.id,
+        title: z.title || `${z.examYear} • ${z.semester} • ${z.department}`,
+        examYear: z.examYear,
+        semester: z.semester,
+        department: z.department,
+        downloadUrl: z.downloadUrl,
+        queuedCount: countMap.get(z.id) || 0,
+      })),
+    );
+  } catch (err) {
+    if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// POST /api/admin/qp-import/scan-zip (One-click server-side extraction of 1 ZIP)
+router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
+  if (isScanningZip) {
+    res.status(409).json({
+      error: "scan_in_progress",
+      message: "Another ZIP scan is currently running. Please wait a moment and try again.",
+    });
+    return;
+  }
+
+  const semesterQpId = Number(req.body?.semesterQpId);
+  const uploadToDrive = req.body?.uploadToDrive !== false;
+
+  if (!Number.isInteger(semesterQpId) || semesterQpId <= 0) {
+    res.status(400).json({ error: "invalid_request", message: "Valid semesterQpId is required." });
+    return;
+  }
+
+  isScanningZip = true;
+  try {
+    await ensureTables();
+    const [zip] = await db.select().from(semesterQps).where(eq(semesterQps.id, semesterQpId));
+    if (!zip || !zip.downloadUrl) {
+      res.status(404).json({ error: "not_found", message: "ZIP record not found." });
+      return;
+    }
+
+    const dl = await fetch(zip.downloadUrl, { signal: AbortSignal.timeout(45000) });
+    if (!dl.ok) {
+      res.status(502).json({
+        error: "download_failed",
+        message: `Could not download ZIP from source (HTTP ${dl.status}).`,
+      });
+      return;
+    }
+
+    const zipBuf = Buffer.from(await dl.arrayBuffer());
+    if (zipBuf.length > MAX_ZIP_BYTES) {
+      res.status(413).json({
+        error: "zip_too_large",
+        message: "ZIP archive exceeds the 60 MB server limit. Use the CLI script for this file.",
+      });
+      return;
+    }
+
+    const extractedPdfs = extractPdfEntriesFromZip(zipBuf);
+    const [allSubjects, allSemesters, aliasRows, existingHashes] = await Promise.all([
+      db.select({ id: subjects.id, name: subjects.name, semesterId: subjects.semesterId }).from(subjects),
+      db.select({ id: semesters.id, name: semesters.name }).from(semesters),
+      db.select({ courseCode: subjectCodeAliases.courseCode, subjectId: subjectCodeAliases.subjectId }).from(subjectCodeAliases),
+      db.select({ sha256: qpImportQueue.sha256 }).from(qpImportQueue),
+    ]);
+
+    const semNumById = new Map(allSemesters.map((s) => [s.id, extractSemNum(s.name)]));
+    const aliasMap = new Map(aliasRows.map((a) => [a.courseCode.toUpperCase(), a.subjectId]));
+    const existingSet = new Set(existingHashes.map((h) => h.sha256));
+
+    let queuedNew = 0;
+    let skippedDuplicate = 0;
+    let highConfidence = 0;
+    let needsCheck = 0;
+    let unmatched = 0;
+    let uploadedToDrive = 0;
+    const uploadErrors: string[] = [];
+
+    for (const pdf of extractedPdfs) {
+      if (existingSet.has(pdf.sha256)) {
+        skippedDuplicate += 1;
+        continue;
+      }
+
+      let header = extractPdfHeader(pdf.buffer);
+      if (!isReadableTitle(header.title) && process.env.GEMINI_API_KEY) {
+        const ocrHeader = await extractPdfHeaderWithGemini(pdf.buffer);
+        if (ocrHeader?.title) {
+          header = {
+            title: ocrHeader.title,
+            semester: ocrHeader.semester || header.semester,
+            examSession: ocrHeader.examSession || header.examSession,
+          };
+        }
+      }
+
+      const detectedCode = extractCourseCode(pdf.fileName);
+      const detectedTitle = header.title || pdf.fileName.replace(/\.pdf$/i, "");
+      const detectedSemester = header.semester || zip.semester || null;
+      const detectedExamSession =
+        header.examSession || extractExamSession(`${pdf.fileName} ${zip.title}`, zip.examYear);
+
+      const match = matchSubjectByTitle(
+        header.title,
+        detectedCode,
+        detectedSemester,
+        allSubjects,
+        aliasMap,
+        semNumById,
+      );
+
+      let googleDriveUrl: string | null = null;
+      if (uploadToDrive) {
+        try {
+          googleDriveUrl = await uploadPdfToGoogleDrive(pdf.buffer, pdf.fileName);
+          uploadedToDrive += 1;
+        } catch (uploadErr) {
+          uploadErrors.push(`${pdf.fileName}: ${(uploadErr as Error).message}`);
+        }
+      }
+
+      await db
+        .insert(qpImportQueue)
+        .values({
+          sourceSemesterQpId: zip.id,
+          fileName: pdf.fileName,
+          sha256: pdf.sha256,
+          detectedCode,
+          detectedTitle,
+          detectedSemester,
+          detectedExamSession,
+          suggestedSubjectId: match.suggestedSubjectId,
+          alternativeSuggestions: match.alternatives,
+          confidence: match.confidence.toFixed(3),
+          matchReason: match.matchReason,
+          googleDriveUrl,
+          status: "pending",
+        })
+        .onConflictDoNothing();
+
+      existingSet.add(pdf.sha256);
+      queuedNew += 1;
+      if (match.confidence >= 0.9) highConfidence += 1;
+      else if (match.confidence >= 0.65) needsCheck += 1;
+      else unmatched += 1;
+    }
+
+    res.json({
+      zipId: zip.id,
+      title: zip.title || `${zip.examYear} • ${zip.semester} • ${zip.department}`,
+      pdfsFound: extractedPdfs.length,
+      queuedNew,
+      skippedDuplicate,
+      highConfidence,
+      needsCheck,
+      unmatched,
+      uploadedToDrive,
+      uploadErrors: uploadErrors.slice(0, 5),
+    });
+  } catch (err) {
+    logger.error({ err, semesterQpId }, "Failed to scan official ZIP");
+    res.status(500).json({
+      error: "scan_failed",
+      message: (err as Error).message || "Failed to scan ZIP file.",
+    });
+  } finally {
+    isScanningZip = false;
   }
 });
 
