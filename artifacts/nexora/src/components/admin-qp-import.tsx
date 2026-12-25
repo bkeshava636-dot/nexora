@@ -377,13 +377,13 @@ export function AdminQpImport() {
   });
 
   const bulkApproveMutation = useMutation({
-    mutationFn: (ids: number[]) =>
+    mutationFn: (entries: Array<{ id: number; subjectId?: number; googleDriveUrl?: string }>) =>
       customFetch<{ approvedCount: number; failed: Array<{ id: number; message: string }> }>(
         "/api/admin/qp-import/bulk-approve",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ids }),
+          body: JSON.stringify({ items: entries }),
         }
       ),
     onSuccess: (res) => {
@@ -430,12 +430,18 @@ export function AdminQpImport() {
     { key: "skipped", label: "Skipped", count: counts.skipped },
   ];
 
-  const bulkEligibleIds =
-    activeTab === "high"
-      ? allItems
-          .filter((item) => item.suggestedSubjectId && (urlOverrides[item.id] ?? item.googleDriveUrl))
-          .map((item) => item.id)
-      : [];
+  const isPendingTab = activeTab === "high" || activeTab === "medium" || activeTab === "low";
+  const activeTabLabel = tabs.find((t) => t.key === activeTab)?.label ?? "Selected";
+
+  const bulkEligibleEntries = isPendingTab
+    ? allItems
+        .map((item) => ({
+          id: item.id,
+          subjectId: subjectOverrides[item.id] ?? item.suggestedSubjectId ?? undefined,
+          googleDriveUrl: (urlOverrides[item.id] ?? item.googleDriveUrl ?? "").trim() || undefined,
+        }))
+        .filter((entry) => Boolean(entry.subjectId && entry.googleDriveUrl))
+    : [];
 
   return (
     <div className="space-y-5">
@@ -452,19 +458,20 @@ export function AdminQpImport() {
           </div>
         </div>
 
-        {activeTab === "high" && bulkEligibleIds.length > 0 && (
+        {isPendingTab && bulkEligibleEntries.length > 0 && (
           <button
             type="button"
             disabled={bulkApproveMutation.isPending}
-            onClick={() => bulkApproveMutation.mutate(bulkEligibleIds)}
-            className="focus-ring inline-flex items-center gap-2 rounded-xl bg-[hsl(var(--primary))] px-4 py-2 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            onClick={() => bulkApproveMutation.mutate(bulkEligibleEntries)}
+            className="focus-ring inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+            data-testid="button-bulk-approve-category"
           >
             {bulkApproveMutation.isPending ? (
               <Loader2 size={14} className="animate-spin" />
             ) : (
-              <Sparkles size={14} />
+              <CheckCircle2 size={14} />
             )}
-            Approve All Ready ({bulkEligibleIds.length})
+            Approve All {activeTabLabel} ({bulkEligibleEntries.length})
           </button>
         )}
       </div>

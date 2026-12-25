@@ -468,30 +468,47 @@ router.post("/admin/qp-import/:id/approve", requireAdmin, async (req, res) => {
   }
 });
 
-// POST /api/admin/qp-import/bulk-approve
+// POST /api/admin/qp-import/bulk-approve (Supports optional per-item subjectId & googleDriveUrl overrides)
 router.post("/admin/qp-import/bulk-approve", requireAdmin, async (req, res) => {
-  const ids = Array.isArray(req.body?.ids)
-    ? req.body.ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
-    : [];
+  type BulkEntry = { id: number; subjectId?: number; googleDriveUrl?: string };
+  let entries: BulkEntry[] = [];
 
-  if (ids.length === 0) {
-    res.status(400).json({ error: "invalid_request", message: "Provide at least one item id." });
+  if (Array.isArray(req.body?.items)) {
+    entries = req.body.items
+      .map((entry: unknown) => {
+        const e = entry as { id?: unknown; subjectId?: unknown; googleDriveUrl?: unknown };
+        return {
+          id: Number(e?.id),
+          subjectId: e?.subjectId ? Number(e.subjectId) : undefined,
+          googleDriveUrl: typeof e?.googleDriveUrl === "string" ? e.googleDriveUrl : undefined,
+        };
+      })
+      .filter((e: BulkEntry) => Number.isInteger(e.id) && e.id > 0);
+  } else if (Array.isArray(req.body?.ids)) {
+    entries = req.body.ids
+      .map(Number)
+      .filter((n: number) => Number.isInteger(n) && n > 0)
+      .map((id: number) => ({ id }));
+  }
+
+  if (entries.length === 0) {
+    res.status(400).json({ error: "invalid_request", message: "Provide at least one item to approve." });
     return;
   }
 
   const approved: number[] = [];
   const failed: Array<{ id: number; message: string }> = [];
 
-  for (const id of ids.slice(0, 100)) {
+  for (const entry of entries.slice(0, 100)) {
     try {
-      const result = await approveQueueItem(id);
+      const result = await approveQueueItem(entry.id, entry.subjectId, entry.googleDriveUrl);
       if ("error" in result) {
-        failed.push({ id, message: result.message });
+        failed.push({ id: entry.id, message: result.message });
       } else {
-        approved.push(id);
+        approved.push(entry.id);
       }
     } catch (err) {
-      failed.push({ id, message: (err as Error).message || "Unexpected error" });
+      failed.push({ id: entry.id, message: (err as Error).message || "Unexpected error" });
     }
   }
 
