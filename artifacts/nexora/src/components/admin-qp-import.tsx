@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -89,6 +89,16 @@ export function AdminQpImport() {
   const [uploadToDrive, setUploadToDrive] = useState<boolean>(true);
   const [subjectOverrides, setSubjectOverrides] = useState<Record<number, number>>({});
   const [urlOverrides, setUrlOverrides] = useState<Record<number, string>>({});
+  const [scanAllState, setScanAllState] = useState<{
+    running: boolean;
+    current: number;
+    total: number;
+    currentTitle: string;
+    totalQueued: number;
+    totalDuplicates: number;
+    failedZips: number;
+  } | null>(null);
+  const stopScanRef = useRef(false);
 
   const statusParam = activeTab === "approved" || activeTab === "skipped" ? activeTab : "pending";
   const tierParam = activeTab === "high" || activeTab === "medium" || activeTab === "low" ? activeTab : "all";
@@ -120,6 +130,75 @@ export function AdminQpImport() {
       toast({ title: "ZIP Scan Failed", description: err.message, variant: "destructive" });
     },
   });
+
+  const unscannedZips = useMemo(
+    () => zipSources.filter((z) => z.queuedCount === 0),
+    [zipSources]
+  );
+
+  const handleScanAll = async () => {
+    const queue = unscannedZips.length > 0 ? unscannedZips : zipSources;
+    if (queue.length === 0) return;
+
+    stopScanRef.current = false;
+    let totalQueued = 0;
+    let totalDuplicates = 0;
+    let failedZips = 0;
+
+    setScanAllState({
+      running: true,
+      current: 0,
+      total: queue.length,
+      currentTitle: "",
+      totalQueued: 0,
+      totalDuplicates: 0,
+      failedZips: 0,
+    });
+
+    for (let i = 0; i < queue.length; i += 1) {
+      if (stopScanRef.current) break;
+      const z = queue[i];
+      setScanAllState({
+        running: true,
+        current: i + 1,
+        total: queue.length,
+        currentTitle: z.title,
+        totalQueued,
+        totalDuplicates,
+        failedZips,
+      });
+
+      try {
+        const res = await customFetch<ScanZipResult>("/api/admin/qp-import/scan-zip", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ semesterQpId: z.id, uploadToDrive }),
+        });
+        totalQueued += res.queuedNew;
+        totalDuplicates += res.skippedDuplicate;
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
+      } catch {
+        failedZips += 1;
+      }
+    }
+
+    const stopped = stopScanRef.current;
+    setScanAllState({
+      running: false,
+      current: queue.length,
+      total: queue.length,
+      currentTitle: stopped ? "Paused by admin" : "Complete",
+      totalQueued,
+      totalDuplicates,
+      failedZips,
+    });
+
+    toast({
+      title: stopped ? "Batch scan paused" : "Finished scanning all ZIPs",
+      description: `Queued ${totalQueued} new PDF(s) • ${totalDuplicates} duplicate(s) skipped${failedZips > 0 ? ` • ${failedZips} ZIP(s) failed` : ""}.`,
+    });
+  };
 
   const { data, isLoading } = useQuery<QpImportResponse>({
     queryKey: ["/api/admin/qp-import", statusParam, tierParam],
@@ -276,29 +355,87 @@ export function AdminQpImport() {
 
           <button
             type="button"
-            disabled={!selectedZipId || scanZipMutation.isPending}
+            disabled={!selectedZipId || scanZipMutation.isPending || Boolean(scanAllState?.running)}
             onClick={() =>
               scanZipMutation.mutate({
                 semesterQpId: Number(selectedZipId),
                 uploadToDrive,
               })
             }
-            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-[hsl(var(--primary))] px-5 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 text-xs font-bold text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
             data-testid="button-scan-qp-zip"
           >
             {scanZipMutation.isPending ? (
               <>
                 <Loader2 size={14} className="animate-spin" />
-                Scanning ZIP...
+                Scanning...
               </>
             ) : (
               <>
                 <FileArchive size={14} />
-                Scan ZIP
+                Scan Selected
               </>
             )}
           </button>
+
+          {scanAllState?.running ? (
+            <button
+              type="button"
+              onClick={() => {
+                stopScanRef.current = true;
+              }}
+              className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-red-600 px-4 text-xs font-bold text-white hover:bg-red-700 cursor-pointer"
+              data-testid="button-stop-scan-all"
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={zipSources.length === 0 || scanZipMutation.isPending}
+              onClick={() => {
+                void handleScanAll();
+              }}
+              className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-[hsl(var(--primary))] px-4 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              data-testid="button-scan-all-qp-zips"
+            >
+              <Sparkles size={14} />
+              Scan All ({unscannedZips.length > 0 ? unscannedZips.length : zipSources.length})
+            </button>
+          )}
         </div>
+
+        {scanAllState && (
+          <div className="mt-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+              <span>
+                {scanAllState.running ? (
+                  <>
+                    <Loader2 size={12} className="mr-1.5 inline animate-spin" />
+                    Scanning {scanAllState.current}/{scanAllState.total}: {scanAllState.currentTitle}
+                  </>
+                ) : (
+                  <>
+                    {scanAllState.currentTitle}: {scanAllState.totalQueued} new PDF(s) queued
+                    {scanAllState.totalDuplicates > 0 ? `, ${scanAllState.totalDuplicates} duplicates skipped` : ""}
+                    {scanAllState.failedZips > 0 ? `, ${scanAllState.failedZips} ZIP(s) failed` : ""}
+                  </>
+                )}
+              </span>
+              <span className="text-[hsl(var(--muted-foreground))]">
+                {Math.round((scanAllState.current / Math.max(1, scanAllState.total)) * 100)}%
+              </span>
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
+              <div
+                className="h-full rounded-full bg-[hsl(var(--primary))] transition-all duration-300"
+                style={{
+                  width: `${Math.round((scanAllState.current / Math.max(1, scanAllState.total)) * 100)}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
         <p className="mt-2 text-[11px] text-[hsl(var(--muted-foreground))]">
           Processes 1 ZIP at a time directly on the server: reads the printed Subject Title inside each PDF (with Gemini Vision OCR fallback for scanned PDFs), skips duplicates automatically, and queues papers for review below.
         </p>
