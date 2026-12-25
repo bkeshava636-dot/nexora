@@ -333,8 +333,8 @@ router.get("/admin/qp-import", requireAdmin, async (req, res) => {
   }
 });
 
-// POST /api/admin/qp-import/retry-uploads (Fixes missing Google Drive URLs on queued items)
-router.post("/admin/qp-import/retry-uploads", requireAdmin, async (_req, res) => {
+// POST /api/admin/qp-import/retry-uploads (Batched Drive upload recovery — never times out)
+router.post("/admin/qp-import/retry-uploads", requireAdmin, async (req, res) => {
   if (isScanningZip) {
     res.status(409).json({
       error: "scan_in_progress",
@@ -343,25 +343,38 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (_req, res) =>
     return;
   }
 
+  const maxItems = Math.min(Math.max(1, Number(req.body?.maxItems) || 10), 25);
+  const tier = typeof req.body?.tier === "string" ? req.body.tier : "all";
+
   isScanningZip = true;
   try {
-    const missing = await db
+    const conditions = [
+      eq(qpImportQueue.status, "pending"),
+      or(isNull(qpImportQueue.googleDriveUrl), eq(qpImportQueue.googleDriveUrl, "")),
+    ];
+    if (tier === "high") {
+      conditions.push(gte(qpImportQueue.confidence, "0.900"));
+    } else if (tier === "medium") {
+      conditions.push(and(gte(qpImportQueue.confidence, "0.650"), lt(qpImportQueue.confidence, "0.900")));
+    } else if (tier === "low") {
+      conditions.push(lt(qpImportQueue.confidence, "0.650"));
+    }
+
+    const allMissing = await db
       .select()
       .from(qpImportQueue)
-      .where(
-        and(
-          eq(qpImportQueue.status, "pending"),
-          or(isNull(qpImportQueue.googleDriveUrl), eq(qpImportQueue.googleDriveUrl, "")),
-        ),
-      );
+      .where(and(...conditions))
+      .orderBy(desc(qpImportQueue.confidence), desc(qpImportQueue.id));
 
-    if (missing.length === 0) {
-      res.json({ fixed: 0, failed: 0, errors: [] });
+    if (allMissing.length === 0) {
+      res.json({ fixed: 0, failed: 0, remaining: 0, errors: [] });
       return;
     }
 
-    const byZip = new Map<number, typeof missing>();
-    for (const item of missing) {
+    // Prioritize a single ZIP per batch for fast, low-memory execution on Render
+    const batch = allMissing.slice(0, maxItems);
+    const byZip = new Map<number, typeof batch>();
+    for (const item of batch) {
       if (!item.sourceSemesterQpId) continue;
       const list = byZip.get(item.sourceSemesterQpId) || [];
       list.push(item);
@@ -374,7 +387,10 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (_req, res) =>
 
     for (const [zipId, items] of byZip.entries()) {
       const [zip] = await db.select().from(semesterQps).where(eq(semesterQps.id, zipId));
-      if (!zip?.downloadUrl) continue;
+      if (!zip?.downloadUrl) {
+        failed += items.length;
+        continue;
+      }
 
       const dl = await fetch(zip.downloadUrl, { signal: AbortSignal.timeout(45000) });
       if (!dl.ok) {
@@ -409,7 +425,12 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (_req, res) =>
       }
     }
 
-    res.json({ fixed, failed, errors });
+    res.json({
+      fixed,
+      failed,
+      remaining: Math.max(0, allMissing.length - fixed),
+      errors,
+    });
   } catch (err) {
     logger.error({ err }, "Failed retrying Drive uploads");
     res.status(500).json({ error: "retry_failed", message: (err as Error).message });

@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from "react";
+import { useState, useMemo, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -11,9 +11,22 @@ import {
   HelpCircle,
   UploadCloud,
   Filter,
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  Pencil,
 } from "lucide-react";
 import { customFetch } from "@workspace/api-client-react";
 import { toast } from "@/hooks/use-toast";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+const PAGE_SIZE = 20;
 
 interface SubjectSuggestion {
   subjectId: number;
@@ -101,6 +114,13 @@ interface ScanZipResult {
   uploadErrors: string[];
 }
 
+interface RetryBatchResult {
+  fixed: number;
+  failed: number;
+  remaining: number;
+  errors: string[];
+}
+
 type TabKey = "high" | "medium" | "low" | "approved" | "skipped";
 
 export function AdminQpImport() {
@@ -109,10 +129,17 @@ export function AdminQpImport() {
   const [yearFilter, setYearFilter] = useState<string>("all");
   const [semesterFilter, setSemesterFilter] = useState<string>("all");
   const [branchFilter, setBranchFilter] = useState<string>("all");
+  const [page, setPage] = useState<number>(1);
+
   const [selectedZipId, setSelectedZipId] = useState<string>("");
   const [uploadToDrive, setUploadToDrive] = useState<boolean>(true);
   const [subjectOverrides, setSubjectOverrides] = useState<Record<number, number>>({});
   const [urlOverrides, setUrlOverrides] = useState<Record<number, string>>({});
+
+  // Single shared Subject Picker Modal (prevents rendering 365 <option> nodes per row!)
+  const [pickerItem, setPickerItem] = useState<QpImportItem | null>(null);
+  const [pickerSearch, setPickerSearch] = useState<string>("");
+
   const [scanAllState, setScanAllState] = useState<{
     running: boolean;
     current: number;
@@ -124,8 +151,21 @@ export function AdminQpImport() {
   } | null>(null);
   const stopScanRef = useRef(false);
 
+  const [retryState, setRetryState] = useState<{
+    running: boolean;
+    uploaded: number;
+    failed: number;
+    remaining: number;
+    lastError: string;
+  } | null>(null);
+  const stopRetryRef = useRef(false);
+
   const statusParam = activeTab === "approved" || activeTab === "skipped" ? activeTab : "pending";
   const tierParam = activeTab === "high" || activeTab === "medium" || activeTab === "low" ? activeTab : "all";
+
+  useEffect(() => {
+    setPage(1);
+  }, [activeTab, yearFilter, semesterFilter, branchFilter]);
 
   const { data: zipSources = [] } = useQuery<ZipSourceRow[]>({
     queryKey: ["/api/admin/qp-import/zips"],
@@ -142,12 +182,9 @@ export function AdminQpImport() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
-      if (res.highConfidence > 0) setActiveTab("high");
-      else if (res.needsCheck > 0) setActiveTab("medium");
-      else setActiveTab("low");
       toast({
         title: `Scanned ${res.pdfsFound} PDF(s) from ZIP`,
-        description: `Queued ${res.queuedNew} new (${res.highConfidence} high, ${res.needsCheck} check, ${res.unmatched} unmatched) • ${res.skippedDuplicate} duplicates skipped${uploadToDrive ? ` • ${res.uploadedToDrive} uploaded to Drive` : ""}${res.uploadErrors.length > 0 ? ` • Upload note: ${res.uploadErrors[0]}` : ""}.`,
+        description: `Queued ${res.queuedNew} new (${res.highConfidence} high, ${res.needsCheck} check, ${res.unmatched} unmatched) • ${res.skippedDuplicate} duplicates skipped${uploadToDrive ? ` • ${res.uploadedToDrive} uploaded to Drive` : ""}.`,
       });
     },
     onError: (err: Error) => {
@@ -155,27 +192,63 @@ export function AdminQpImport() {
     },
   });
 
-  const retryUploadsMutation = useMutation({
-    mutationFn: () =>
-      customFetch<{ fixed: number; failed: number; errors: string[] }>(
-        "/api/admin/qp-import/retry-uploads",
-        { method: "POST" }
-      ),
-    onSuccess: (res) => {
-      queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
-      toast({
-        title: `Uploaded ${res.fixed} missing PDF(s) to Drive`,
-        description:
-          res.failed > 0
-            ? `${res.failed} failed${res.errors[0] ? `: ${res.errors[0]}` : ""}`
-            : "All queued papers now have Drive links and are ready to approve!",
-        variant: res.failed > 0 && res.fixed === 0 ? "destructive" : "default",
-      });
-    },
-    onError: (err: Error) => {
-      toast({ title: "Drive Upload Retry Failed", description: err.message, variant: "destructive" });
-    },
-  });
+  const handleRetryMissingUploads = async (priorityTier: "high" | "all" = "high") => {
+    stopRetryRef.current = false;
+    let totalUploaded = 0;
+    let totalFailed = 0;
+    let lastError = "";
+
+    setRetryState({
+      running: true,
+      uploaded: 0,
+      failed: 0,
+      remaining: counts.missingDrive,
+      lastError: "",
+    });
+
+    // Safe loop: upload 10 PDFs per request so Render never times out
+    while (!stopRetryRef.current) {
+      try {
+        const res = await customFetch<RetryBatchResult>("/api/admin/qp-import/retry-uploads", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ maxItems: 10, tier: priorityTier }),
+        });
+
+        totalUploaded += res.fixed;
+        totalFailed += res.failed;
+        if (res.errors?.length) lastError = res.errors[0];
+
+        setRetryState({
+          running: res.remaining > 0 && res.fixed > 0,
+          uploaded: totalUploaded,
+          failed: totalFailed,
+          remaining: res.remaining,
+          lastError,
+        });
+
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
+
+        if (res.remaining === 0 || res.fixed === 0) break;
+      } catch (err) {
+        lastError = (err as Error).message || "Request failed";
+        break;
+      }
+    }
+
+    setRetryState((prev) =>
+      prev ? { ...prev, running: false, uploaded: totalUploaded, failed: totalFailed, lastError } : null
+    );
+
+    toast({
+      title: `Uploaded ${totalUploaded} PDF(s) to Google Drive`,
+      description:
+        totalFailed > 0
+          ? `${totalFailed} failed${lastError ? ` (${lastError})` : ""}.`
+          : "All targeted papers now have Drive links and are ready to approve!",
+      variant: totalFailed > 0 && totalUploaded === 0 ? "destructive" : "default",
+    });
+  };
 
   const unscannedZips = useMemo(
     () => zipSources.filter((z) => z.queuedCount === 0),
@@ -239,11 +312,6 @@ export function AdminQpImport() {
       totalDuplicates,
       failedZips,
     });
-
-    toast({
-      title: stopped ? "Batch scan paused" : "Finished scanning all ZIPs",
-      description: `Queued ${totalQueued} new PDF(s) • ${totalDuplicates} duplicate(s) skipped${failedZips > 0 ? ` • ${failedZips} ZIP(s) failed` : ""}.`,
-    });
   };
 
   const { data, isLoading } = useQuery<QpImportResponse>({
@@ -263,16 +331,27 @@ export function AdminQpImport() {
   const subjectsMeta = data?.subjectsMeta ?? [];
   const branches = data?.branches ?? [];
 
-  const filteredDropdownSubjects = useMemo(() => {
-    return subjectsMeta.filter((s) => {
-      if (yearFilter !== "all" && s.yearNum && String(s.yearNum) !== yearFilter) return false;
-      if (semesterFilter !== "all" && s.semNum && String(s.semNum) !== semesterFilter) return false;
-      if (branchFilter !== "all" && s.branchShortName.toUpperCase() !== branchFilter.toUpperCase()) return false;
-      return true;
-    });
-  }, [subjectsMeta, yearFilter, semesterFilter, branchFilter]);
+  const subjectMetaById = useMemo(() => {
+    const map = new Map<number, SubjectMeta>();
+    for (const s of subjectsMeta) map.set(s.id, s);
+    return map;
+  }, [subjectsMeta]);
 
-  const dropdownSubjects = filteredDropdownSubjects.length > 0 ? filteredDropdownSubjects : subjectsMeta;
+  const pickerSubjects = useMemo(() => {
+    const q = pickerSearch.trim().toLowerCase();
+    return subjectsMeta
+      .filter((s) => {
+        if (q) {
+          const hay = `${s.name} ${s.branchShortName} ${s.semesterName}`.toLowerCase();
+          return hay.includes(q);
+        }
+        if (yearFilter !== "all" && s.yearNum && String(s.yearNum) !== yearFilter) return false;
+        if (semesterFilter !== "all" && s.semNum && String(s.semNum) !== semesterFilter) return false;
+        if (branchFilter !== "all" && s.branchShortName.toUpperCase() !== branchFilter.toUpperCase()) return false;
+        return true;
+      })
+      .slice(0, 60);
+  }, [subjectsMeta, pickerSearch, yearFilter, semesterFilter, branchFilter]);
 
   const approveMutation = useMutation({
     mutationFn: ({ id, subjectId, googleDriveUrl }: { id: number; subjectId?: number; googleDriveUrl?: string }) =>
@@ -328,7 +407,11 @@ export function AdminQpImport() {
     },
   });
 
-  const items = data?.items ?? [];
+  const allItems = data?.items ?? [];
+  const totalPages = Math.max(1, Math.ceil(allItems.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageItems = allItems.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
   const counts = data?.counts ?? {
     pending: 0,
     high: 0,
@@ -349,11 +432,13 @@ export function AdminQpImport() {
 
   const bulkEligibleIds =
     activeTab === "high"
-      ? items.filter((item) => item.suggestedSubjectId && (urlOverrides[item.id] ?? item.googleDriveUrl)).map((item) => item.id)
+      ? allItems
+          .filter((item) => item.suggestedSubjectId && (urlOverrides[item.id] ?? item.googleDriveUrl))
+          .map((item) => item.id)
       : [];
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--primary)/.12)] text-[hsl(var(--primary))]">
@@ -384,34 +469,71 @@ export function AdminQpImport() {
         )}
       </div>
 
-      {/* Warning banner when earlier scans had missing Google Drive URLs */}
+      {/* Warning banner when queued papers are missing Google Drive links */}
       {counts.missingDrive > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs">
-          <div className="flex items-center gap-2.5 text-amber-900 dark:text-amber-200">
-            <AlertTriangle size={16} className="shrink-0" />
-            <span>
-              <strong>{counts.missingDrive} queued paper(s)</strong> are missing their Google Drive link — that&apos;s why the <strong>Approve</strong> button is disabled for them. Click the button to upload them to Google Drive now.
-            </span>
+        <div className="space-y-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-amber-900 dark:text-amber-200">
+              <AlertTriangle size={16} className="shrink-0" />
+              <span>
+                <strong>{counts.missingDrive} queued paper(s)</strong> are missing their Google Drive link (so <strong>Approve</strong> is disabled for them). Upload them in safe batches of 10:
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {retryState?.running ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopRetryRef.current = true;
+                  }}
+                  className="focus-ring inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700 cursor-pointer"
+                >
+                  Stop Upload
+                </button>
+              ) : (
+                <>
+                  {counts.high > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(scanAllState?.running)}
+                      onClick={() => {
+                        void handleRetryMissingUploads("high");
+                      }}
+                      className="focus-ring inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                      data-testid="button-retry-high-uploads"
+                    >
+                      <UploadCloud size={14} />
+                      Upload High Confidence First ({counts.high})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={Boolean(scanAllState?.running)}
+                    onClick={() => {
+                      void handleRetryMissingUploads("all");
+                    }}
+                    className="focus-ring inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                    data-testid="button-retry-drive-uploads"
+                  >
+                    <UploadCloud size={14} />
+                    Upload All Missing ({counts.missingDrive})
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-          <button
-            type="button"
-            disabled={retryUploadsMutation.isPending || Boolean(scanAllState?.running)}
-            onClick={() => retryUploadsMutation.mutate()}
-            className="focus-ring inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
-            data-testid="button-retry-drive-uploads"
-          >
-            {retryUploadsMutation.isPending ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : (
-              <UploadCloud size={14} />
-            )}
-            {retryUploadsMutation.isPending ? "Uploading..." : `Upload Missing PDFs (${counts.missingDrive})`}
-          </button>
+          {retryState && (
+            <div className="rounded-xl bg-[hsl(var(--background)/.7)] px-3 py-2 text-[11px] font-semibold text-[hsl(var(--foreground))]">
+              {retryState.running && <Loader2 size={12} className="mr-1.5 inline animate-spin" />}
+              Uploaded: <strong>{retryState.uploaded}</strong> • Failed: <strong>{retryState.failed}</strong> • Remaining: <strong>{retryState.remaining}</strong>
+              {retryState.lastError ? ` • Note: ${retryState.lastError}` : ""}
+            </div>
+          )}
         </div>
       )}
 
       {/* One-Click Server ZIP Scanner */}
-      <div className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 sm:p-5">
+      <div className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
           <div className="flex-1">
             <label className="mb-1.5 block text-xs font-bold text-[hsl(var(--foreground))]">
@@ -433,14 +555,14 @@ export function AdminQpImport() {
             </select>
           </div>
 
-          <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-3 text-xs font-semibold text-[hsl(var(--foreground))]">
+          <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-3 text-xs font-semibold">
             <input
               type="checkbox"
               checked={uploadToDrive}
               onChange={(e) => setUploadToDrive(e.target.checked)}
               className="h-3.5 w-3.5 accent-[hsl(var(--primary))]"
             />
-            Upload PDFs to Google Drive
+            Upload to Drive
           </label>
 
           <button
@@ -452,20 +574,10 @@ export function AdminQpImport() {
                 uploadToDrive,
               })
             }
-            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 text-xs font-bold text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
-            data-testid="button-scan-qp-zip"
+            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 text-xs font-bold hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
           >
-            {scanZipMutation.isPending ? (
-              <>
-                <Loader2 size={14} className="animate-spin" />
-                Scanning...
-              </>
-            ) : (
-              <>
-                <FileArchive size={14} />
-                Scan Selected
-              </>
-            )}
+            {scanZipMutation.isPending ? <Loader2 size={14} className="animate-spin" /> : <FileArchive size={14} />}
+            Scan Selected
           </button>
 
           {scanAllState?.running ? (
@@ -474,8 +586,7 @@ export function AdminQpImport() {
               onClick={() => {
                 stopScanRef.current = true;
               }}
-              className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-red-600 px-4 text-xs font-bold text-white hover:bg-red-700 cursor-pointer"
-              data-testid="button-stop-scan-all"
+              className="focus-ring inline-flex h-10 shrink-0 items-center justify-center rounded-xl bg-red-600 px-4 text-xs font-bold text-white hover:bg-red-700 cursor-pointer"
             >
               Stop
             </button>
@@ -487,45 +598,12 @@ export function AdminQpImport() {
                 void handleScanAll();
               }}
               className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-[hsl(var(--primary))] px-4 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              data-testid="button-scan-all-qp-zips"
             >
               <Sparkles size={14} />
               Scan All ({unscannedZips.length > 0 ? unscannedZips.length : zipSources.length})
             </button>
           )}
         </div>
-
-        {scanAllState && (
-          <div className="mt-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] p-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
-              <span>
-                {scanAllState.running ? (
-                  <>
-                    <Loader2 size={12} className="mr-1.5 inline animate-spin" />
-                    Scanning {scanAllState.current}/{scanAllState.total}: {scanAllState.currentTitle}
-                  </>
-                ) : (
-                  <>
-                    {scanAllState.currentTitle}: {scanAllState.totalQueued} new PDF(s) queued
-                    {scanAllState.totalDuplicates > 0 ? `, ${scanAllState.totalDuplicates} duplicates skipped` : ""}
-                    {scanAllState.failedZips > 0 ? `, ${scanAllState.failedZips} ZIP(s) failed` : ""}
-                  </>
-                )}
-              </span>
-              <span className="text-[hsl(var(--muted-foreground))]">
-                {Math.round((scanAllState.current / Math.max(1, scanAllState.total)) * 100)}%
-              </span>
-            </div>
-            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
-              <div
-                className="h-full rounded-full bg-[hsl(var(--primary))] transition-all duration-300"
-                style={{
-                  width: `${Math.round((scanAllState.current / Math.max(1, scanAllState.total)) * 100)}%`,
-                }}
-              />
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Year / Semester / Branch Filters */}
@@ -590,6 +668,7 @@ export function AdminQpImport() {
         )}
       </div>
 
+      {/* Tabs */}
       <div className="flex flex-wrap gap-2">
         {tabs.map((tab) => (
           <button
@@ -608,23 +687,25 @@ export function AdminQpImport() {
         ))}
       </div>
 
+      {/* Paginated Cards (lightweight DOM — 20 items per page, zero duplicate <option> lists!) */}
       {isLoading ? (
         <div className="flex h-40 items-center justify-center rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
           <Loader2 className="h-6 w-6 animate-spin text-[hsl(var(--muted-foreground))]" />
         </div>
-      ) : items.length === 0 ? (
+      ) : allItems.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[hsl(var(--border))] bg-[hsl(var(--card)/.5)] p-10 text-center">
           <FileArchive size={28} className="mx-auto text-[hsl(var(--muted-foreground))]" />
-          <p className="mt-3 text-sm font-bold text-[hsl(var(--foreground))]">No papers match these filters</p>
+          <p className="mt-3 text-sm font-bold">No papers match these filters</p>
           <p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
             Try clearing your Year / Semester / Branch filters or scan a ZIP above.
           </p>
         </div>
       ) : (
         <div className="space-y-3">
-          {items.map((item) => {
+          {pageItems.map((item) => {
             const conf = Number(item.confidence || 0);
-            const selectedSubjectId = subjectOverrides[item.id] ?? item.suggestedSubjectId ?? "";
+            const selectedSubjectId = subjectOverrides[item.id] ?? item.suggestedSubjectId ?? null;
+            const selectedMeta = selectedSubjectId ? subjectMetaById.get(selectedSubjectId) : undefined;
             const driveUrlValue = urlOverrides[item.id] ?? item.googleDriveUrl ?? "";
             const missingReason = !selectedSubjectId
               ? "Select a target subject"
@@ -650,13 +731,7 @@ export function AdminQpImport() {
                         {item.detectedTitle || item.fileName}
                       </p>
                       <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${badgeColor}`}>
-                        {conf >= 0.9 ? (
-                          <CheckCircle2 size={11} />
-                        ) : conf >= 0.65 ? (
-                          <AlertTriangle size={11} />
-                        ) : (
-                          <HelpCircle size={11} />
-                        )}
+                        {conf >= 0.9 ? <CheckCircle2 size={11} /> : conf >= 0.65 ? <AlertTriangle size={11} /> : <HelpCircle size={11} />}
                         {Math.round(conf * 100)}% Match
                       </span>
                       {item.sourceYearNum && (
@@ -701,26 +776,21 @@ export function AdminQpImport() {
                         <label className="mb-1 block text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
                           Target Subject
                         </label>
-                        <select
-                          value={selectedSubjectId}
-                          onChange={(e) =>
-                            setSubjectOverrides((prev) => ({
-                              ...prev,
-                              [item.id]: Number(e.target.value),
-                            }))
-                          }
-                          className="input-style h-9 w-full text-xs"
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPickerSearch("");
+                            setPickerItem(item);
+                          }}
+                          className="focus-ring flex h-9 w-full items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-left text-xs hover:bg-[hsl(var(--muted)/.4)] cursor-pointer"
                         >
-                          <option value="">Select subject...</option>
-                          {dropdownSubjects.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.name}
-                              {s.branchShortName || s.semNum
-                                ? ` (${[s.branchShortName, s.semNum ? `Sem ${s.semNum}` : ""].filter(Boolean).join(" · ")})`
-                                : ""}
-                            </option>
-                          ))}
-                        </select>
+                          <span className="truncate font-semibold">
+                            {selectedMeta
+                              ? `${selectedMeta.name} (${[selectedMeta.branchShortName, selectedMeta.semNum ? `Sem ${selectedMeta.semNum}` : ""].filter(Boolean).join(" · ")})`
+                              : "Click to select subject..."}
+                          </span>
+                          <Pencil size={12} className="shrink-0 text-[hsl(var(--muted-foreground))]" />
+                        </button>
                       </div>
 
                       <div className="sm:col-span-4">
@@ -749,7 +819,7 @@ export function AdminQpImport() {
                           onClick={() =>
                             approveMutation.mutate({
                               id: item.id,
-                              subjectId: Number(selectedSubjectId),
+                              subjectId: selectedSubjectId ?? undefined,
                               googleDriveUrl: driveUrlValue,
                             })
                           }
@@ -778,8 +848,85 @@ export function AdminQpImport() {
               </div>
             );
           })}
+
+          {/* Pagination */}
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 py-3 text-xs">
+              <span className="text-[hsl(var(--muted-foreground))]">
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, allItems.length)} of {allItems.length}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="focus-ring inline-flex items-center gap-1 rounded-lg border border-[hsl(var(--border))] px-2.5 py-1.5 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft size={13} /> Prev
+                </button>
+                <span className="font-bold">
+                  Page {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="focus-ring inline-flex items-center gap-1 rounded-lg border border-[hsl(var(--border))] px-2.5 py-1.5 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  Next <ChevronRight size={13} />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
+
+      {/* Shared Subject Picker Modal (keeps DOM ultra-fast even with 600+ items!) */}
+      <Dialog open={Boolean(pickerItem)} onOpenChange={(open) => !open && setPickerItem(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="text-base">Choose Target Subject</DialogTitle>
+            <DialogDescription className="text-xs">
+              Assign <strong>{pickerItem?.detectedTitle || pickerItem?.fileName}</strong> to its exact subject.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="relative">
+            <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+            <input
+              type="search"
+              autoFocus
+              value={pickerSearch}
+              onChange={(e) => setPickerSearch(e.target.value)}
+              placeholder="Search subject, branch, or semester..."
+              className="input-style h-9 w-full pl-9 text-xs"
+            />
+          </div>
+          <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
+            {pickerSubjects.length === 0 ? (
+              <p className="py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">No matching subjects.</p>
+            ) : (
+              pickerSubjects.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    if (pickerItem) {
+                      setSubjectOverrides((prev) => ({ ...prev, [pickerItem.id]: s.id }));
+                    }
+                    setPickerItem(null);
+                  }}
+                  className="focus-ring flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs hover:bg-[hsl(var(--muted))] cursor-pointer"
+                >
+                  <span className="font-semibold text-[hsl(var(--foreground))]">{s.name}</span>
+                  <span className="ml-2 shrink-0 text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
+                    {[s.branchShortName, s.semNum ? `Sem ${s.semNum}` : ""].filter(Boolean).join(" · ")}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
