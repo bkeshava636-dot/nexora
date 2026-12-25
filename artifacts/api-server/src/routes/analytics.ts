@@ -570,4 +570,187 @@ router.get("/admin/analytics/stats", requireAdmin, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// PWA App Download / Install Analytics (stored in app_settings)
+// ---------------------------------------------------------------------------
+
+const PWA_INSTALL_STATS_KEY = "pwa_install_stats";
+
+type PwaPlatform = "android" | "desktop" | "ios" | "other";
+type PwaSource = "popup" | "header" | "browser";
+
+interface PwaInstallStats {
+  total: number;
+  byPlatform: Record<PwaPlatform, number>;
+  bySource: Record<PwaSource, number>;
+  daily: Record<string, number>;
+}
+
+const DEFAULT_PWA_STATS: PwaInstallStats = {
+  total: 0,
+  byPlatform: { android: 0, desktop: 0, ios: 0, other: 0 },
+  bySource: { popup: 0, header: 0, browser: 0 },
+  daily: {},
+};
+
+function getIstDateKey(offsetDays = 0): string {
+  const now = new Date();
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000 + offsetDays * 86400000);
+  return ist.toISOString().slice(0, 10);
+}
+
+async function readPwaInstallStats(): Promise<PwaInstallStats> {
+  try {
+    const [record] = await db
+      .select()
+      .from(appSettings)
+      .where(eq(appSettings.key, PWA_INSTALL_STATS_KEY));
+
+    if (record?.value) {
+      const parsed = JSON.parse(record.value) as Partial<PwaInstallStats>;
+      return {
+        total: Number(parsed.total || 0),
+        byPlatform: {
+          android: Number(parsed.byPlatform?.android || 0),
+          desktop: Number(parsed.byPlatform?.desktop || 0),
+          ios: Number(parsed.byPlatform?.ios || 0),
+          other: Number(parsed.byPlatform?.other || 0),
+        },
+        bySource: {
+          popup: Number(parsed.bySource?.popup || 0),
+          header: Number(parsed.bySource?.header || 0),
+          browser: Number(parsed.bySource?.browser || 0),
+        },
+        daily: parsed.daily && typeof parsed.daily === "object" ? parsed.daily : {},
+      };
+    }
+  } catch (err) {
+    logger.warn({ err }, "Could not read pwa_install_stats from DB");
+  }
+  return {
+    total: 0,
+    byPlatform: { android: 0, desktop: 0, ios: 0, other: 0 },
+    bySource: { popup: 0, header: 0, browser: 0 },
+    daily: {},
+  };
+}
+
+// POST /api/analytics/pwa-install (Public — records a single PWA installation)
+router.post("/analytics/pwa-install", async (req, res) => {
+  try {
+    const userAgent = req.headers["user-agent"] ? String(req.headers["user-agent"]).slice(0, 255) : null;
+    if (isAutomatedTraffic(userAgent)) {
+      res.json({ recorded: false });
+      return;
+    }
+
+    const rawPlatform = String(req.body?.platform || "other").toLowerCase();
+    const platform: PwaPlatform =
+      rawPlatform === "android" || rawPlatform === "desktop" || rawPlatform === "ios"
+        ? rawPlatform
+        : "other";
+
+    const rawSource = String(req.body?.source || "browser").toLowerCase();
+    const source: PwaSource =
+      rawSource === "popup" || rawSource === "header" || rawSource === "browser"
+        ? rawSource
+        : "browser";
+
+    const todayKey = getIstDateKey(0);
+    const stats = await readPwaInstallStats();
+
+    stats.total += 1;
+    stats.byPlatform[platform] = (stats.byPlatform[platform] || 0) + 1;
+    stats.bySource[source] = (stats.bySource[source] || 0) + 1;
+    stats.daily[todayKey] = Number(stats.daily[todayKey] || 0) + 1;
+
+    // Trim daily history to last 90 days to keep the setting compact
+    const keys = Object.keys(stats.daily).sort();
+    if (keys.length > 90) {
+      for (const oldKey of keys.slice(0, keys.length - 90)) {
+        delete stats.daily[oldKey];
+      }
+    }
+
+    try {
+      await db
+        .insert(appSettings)
+        .values({
+          key: PWA_INSTALL_STATS_KEY,
+          value: JSON.stringify(stats),
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: appSettings.key,
+          set: {
+            value: JSON.stringify(stats),
+            updatedAt: new Date(),
+          },
+        });
+    } catch (insertErr: unknown) {
+      const pgErr = (insertErr as { cause?: { code?: string }; code?: string })?.cause || (insertErr as { code?: string });
+      if (pgErr?.code === "42P01") {
+        await ensureTables();
+        await db
+          .insert(appSettings)
+          .values({
+            key: PWA_INSTALL_STATS_KEY,
+            value: JSON.stringify(stats),
+            updatedAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: appSettings.key,
+            set: {
+              value: JSON.stringify(stats),
+              updatedAt: new Date(),
+            },
+          });
+      } else {
+        throw insertErr;
+      }
+    }
+
+    res.json({ recorded: true, total: stats.total });
+  } catch (err) {
+    logger.error({ err }, "Error recording PWA install");
+    res.status(500).json({ error: "internal_error", message: "Failed to record PWA install." });
+  }
+});
+
+// GET /api/admin/analytics/pwa-installs (Admin only)
+router.get("/admin/analytics/pwa-installs", requireAdmin, async (_req, res) => {
+  try {
+    const stats = await readPwaInstallStats();
+    const todayKey = getIstDateKey(0);
+    const today = Number(stats.daily[todayKey] || 0);
+
+    let last7Days = 0;
+    for (let i = 0; i < 7; i += 1) {
+      last7Days += Number(stats.daily[getIstDateKey(-i)] || 0);
+    }
+
+    let last30Days = 0;
+    const dailyList: Array<{ date: string; installs: number }> = [];
+    for (let i = 29; i >= 0; i -= 1) {
+      const d = getIstDateKey(-i);
+      const count = Number(stats.daily[d] || 0);
+      last30Days += count;
+      dailyList.push({ date: d, installs: count });
+    }
+
+    res.json({
+      total: stats.total,
+      today,
+      last7Days,
+      last30Days,
+      byPlatform: stats.byPlatform,
+      bySource: stats.bySource,
+      daily: dailyList,
+    });
+  } catch (err) {
+    logger.error({ err }, "Error fetching PWA install stats");
+    res.status(500).json({ error: "internal_error", message: "Failed to fetch PWA install statistics." });
+  }
+});
+
 export default router;

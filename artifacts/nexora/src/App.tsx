@@ -354,7 +354,7 @@ function Shell({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={() => {
-                void triggerInstall();
+                void triggerInstall("header");
               }}
               className="focus-ring inline-flex items-center gap-1.5 rounded-xl bg-[hsl(var(--primary))] px-3 py-2 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs transition-opacity hover:opacity-90 cursor-pointer"
               aria-label="Download Nexora App"

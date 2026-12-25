@@ -1,4 +1,5 @@
 import { useState, useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Area,
   AreaChart,
@@ -11,6 +12,7 @@ import {
   YAxis,
 } from "recharts";
 import {
+  customFetch,
   useGetAdminAnalyticsStats,
   type DailyBreakdownItem,
 } from "@workspace/api-client-react";
@@ -22,6 +24,7 @@ import {
   BookOpen,
   Calendar,
   Clock3,
+  Download,
   Eye,
   Globe,
   GraduationCap,
@@ -33,6 +36,16 @@ import {
   TrendingUp,
   Users,
 } from "lucide-react";
+
+interface PwaInstallAnalytics {
+  total: number;
+  today: number;
+  last7Days: number;
+  last30Days: number;
+  byPlatform: { android: number; desktop: number; ios: number; other: number };
+  bySource: { popup: number; header: number; browser: number };
+  daily: Array<{ date: string; installs: number }>;
+}
 
 interface CustomTooltipProps {
   active?: boolean;
@@ -75,6 +88,15 @@ export function AdminAnalytics() {
   const [academicTab, setAcademicTab] = useState<"branch" | "year" | "semester" | "combination">("branch");
   const { data, isLoading, isError, refetch, isFetching } =
     useGetAdminAnalyticsStats(selectedDays);
+  const {
+    data: pwaStats,
+    refetch: refetchPwa,
+    isFetching: isFetchingPwa,
+  } = useQuery<PwaInstallAnalytics>({
+    queryKey: ["/api/admin/analytics/pwa-installs"],
+    queryFn: () =>
+      customFetch<PwaInstallAnalytics>("/api/admin/analytics/pwa-installs"),
+  });
 
   const dayOptions = [
     { label: "Last 7 Days", value: 7 },
@@ -131,13 +153,16 @@ export function AdminAnalytics() {
 
           <button
             type="button"
-            onClick={() => refetch()}
-            disabled={isFetching}
+            onClick={() => {
+              void refetch();
+              void refetchPwa();
+            }}
+            disabled={isFetching || isFetchingPwa}
             className="focus-ring inline-flex items-center gap-1.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2 text-xs font-bold text-[hsl(var(--foreground))] hover:bg-[hsl(var(--muted)/.6)] disabled:opacity-50"
             title="Refresh analytics data"
             data-testid="button-refresh-analytics"
           >
-            <RefreshCw size={13} className={isFetching ? "animate-spin" : ""} />
+            <RefreshCw size={13} className={isFetching || isFetchingPwa ? "animate-spin" : ""} />
             <span className="hidden sm:inline">Refresh</span>
           </button>
         </div>
@@ -287,6 +312,99 @@ export function AdminAnalytics() {
               <p className="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
                 Verified public counter tally
               </p>
+            </div>
+          </div>
+
+          {/* PWA App Downloads Analytics Card */}
+          <div
+            className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 sm:p-6 shadow-xs"
+            data-testid="admin-pwa-downloads-card"
+          >
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-3">
+                <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--primary)/.12)] text-[hsl(var(--primary))]">
+                  <Download size={20} />
+                </span>
+                <div>
+                  <h3 className="text-base font-bold text-[hsl(var(--foreground))]">
+                    PWA App Downloads
+                  </h3>
+                  <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                    Unique devices that installed Nexora as an app (counted once per device).
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="display-font text-3xl font-extrabold tracking-tight text-[hsl(var(--foreground))]">
+                  {(pwaStats?.total ?? 0).toLocaleString()}
+                </span>
+                <span className="text-xs font-medium text-[hsl(var(--muted-foreground))]">
+                  total installs
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-5 grid gap-3 sm:grid-cols-3">
+              <div className="rounded-xl border border-[hsl(var(--border)/.7)] bg-[hsl(var(--background)/.5)] p-3.5">
+                <p className="text-[11px] font-bold text-[hsl(var(--muted-foreground))]">Today</p>
+                <p className="mt-1 text-xl font-extrabold text-[hsl(var(--foreground))]">
+                  {(pwaStats?.today ?? 0).toLocaleString()}
+                </p>
+              </div>
+              <div className="rounded-xl border border-[hsl(var(--border)/.7)] bg-[hsl(var(--background)/.5)] p-3.5">
+                <p className="text-[11px] font-bold text-[hsl(var(--muted-foreground))]">Last 7 Days</p>
+                <p className="mt-1 text-xl font-extrabold text-[hsl(var(--foreground))]">
+                  {(pwaStats?.last7Days ?? 0).toLocaleString()}
+                </p>
+              </div>
+              <div className="rounded-xl border border-[hsl(var(--border)/.7)] bg-[hsl(var(--background)/.5)] p-3.5">
+                <p className="text-[11px] font-bold text-[hsl(var(--muted-foreground))]">Last 30 Days</p>
+                <p className="mt-1 text-xl font-extrabold text-[hsl(var(--foreground))]">
+                  {(pwaStats?.last30Days ?? 0).toLocaleString()}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              <div className="rounded-xl border border-[hsl(var(--border)/.7)] bg-[hsl(var(--background)/.4)] p-4">
+                <p className="mb-2.5 text-xs font-bold text-[hsl(var(--foreground))]">By Platform</p>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="flex items-center justify-between rounded-lg bg-[hsl(var(--muted)/.4)] px-3 py-1.5">
+                    <span className="text-[hsl(var(--muted-foreground))]">Android</span>
+                    <span className="font-bold">{(pwaStats?.byPlatform.android ?? 0).toLocaleString()}</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-[hsl(var(--muted)/.4)] px-3 py-1.5">
+                    <span className="text-[hsl(var(--muted-foreground))]">Desktop</span>
+                    <span className="font-bold">{(pwaStats?.byPlatform.desktop ?? 0).toLocaleString()}</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-[hsl(var(--muted)/.4)] px-3 py-1.5">
+                    <span className="text-[hsl(var(--muted-foreground))]">iOS</span>
+                    <span className="font-bold">{(pwaStats?.byPlatform.ios ?? 0).toLocaleString()}</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-[hsl(var(--muted)/.4)] px-3 py-1.5">
+                    <span className="text-[hsl(var(--muted-foreground))]">Other</span>
+                    <span className="font-bold">{(pwaStats?.byPlatform.other ?? 0).toLocaleString()}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[hsl(var(--border)/.7)] bg-[hsl(var(--background)/.4)] p-4">
+                <p className="mb-2.5 text-xs font-bold text-[hsl(var(--foreground))]">By Install Source</p>
+                <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
+                  <div className="flex items-center justify-between rounded-lg bg-[hsl(var(--muted)/.4)] px-3 py-1.5 sm:flex-col sm:items-start">
+                    <span className="text-[hsl(var(--muted-foreground))]">Popup</span>
+                    <span className="font-bold">{(pwaStats?.bySource.popup ?? 0).toLocaleString()}</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-[hsl(var(--muted)/.4)] px-3 py-1.5 sm:flex-col sm:items-start">
+                    <span className="text-[hsl(var(--muted-foreground))]">Top Bar</span>
+                    <span className="font-bold">{(pwaStats?.bySource.header ?? 0).toLocaleString()}</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg bg-[hsl(var(--muted)/.4)] px-3 py-1.5 sm:flex-col sm:items-start">
+                    <span className="text-[hsl(var(--muted-foreground))]">Browser</span>
+                    <span className="font-bold">{(pwaStats?.bySource.browser ?? 0).toLocaleString()}</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 

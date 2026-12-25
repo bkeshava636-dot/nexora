@@ -1,23 +1,61 @@
 import { useEffect, useState, useCallback } from "react";
+import { customFetch } from "@workspace/api-client-react";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
 }
 
+export type PwaInstallSource = "popup" | "header" | "browser";
+
 const INSTALLED_KEY = "nexora_pwa_installed";
 const PROMPT_SEEN_KEY = "nexora_pwa_prompt_seen";
+const INSTALL_REPORTED_KEY = "nexora_pwa_install_reported";
 
 // Module-level shared state so header button & first-visit prompt stay in sync
 let sharedDeferredPrompt: BeforeInstallPromptEvent | null = null;
 let sharedIsInstalled = false;
 let sharedPromptSeen = false;
 let sharedIosGuideOpen = false;
+let lastInstallSource: PwaInstallSource = "browser";
 let listenersInitialized = false;
 const subscribers = new Set<() => void>();
 
 function notify() {
   subscribers.forEach((cb) => cb());
+}
+
+function detectPlatform(): "android" | "ios" | "desktop" | "other" {
+  if (typeof window === "undefined") return "other";
+  const ua = (window.navigator.userAgent || "").toLowerCase();
+  if (/iphone|ipad|ipod/.test(ua)) return "ios";
+  if (/android/.test(ua)) return "android";
+  if (/windows|macintosh|linux|cros/.test(ua)) return "desktop";
+  return "other";
+}
+
+function reportPwaInstall(source: PwaInstallSource) {
+  if (typeof window === "undefined") return;
+  try {
+    if (localStorage.getItem(INSTALL_REPORTED_KEY) === "1") return;
+    localStorage.setItem(INSTALL_REPORTED_KEY, "1");
+  } catch {
+    // Proceed best-effort
+  }
+
+  void customFetch("/api/analytics/pwa-install", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      platform: detectPlatform(),
+      source,
+    }),
+  }).catch(() => {
+    // Non-fatal: reset flag so a future online launch can retry
+    try {
+      localStorage.removeItem(INSTALL_REPORTED_KEY);
+    } catch {}
+  });
 }
 
 function detectStandalone(): boolean {
@@ -56,11 +94,13 @@ function initListeners() {
   sharedPromptSeen = detectPromptSeen();
 
   // If the user is already running as an installed app, persist that flag
+  // (also captures iOS Add-to-Home-Screen launches for analytics)
   if (sharedIsInstalled) {
     try {
       localStorage.setItem(INSTALLED_KEY, "1");
       localStorage.setItem(PROMPT_SEEN_KEY, "1");
     } catch {}
+    reportPwaInstall(detectIsIos() ? "browser" : lastInstallSource);
   }
 
   window.addEventListener("beforeinstallprompt", (event: Event) => {
@@ -78,6 +118,7 @@ function initListeners() {
       localStorage.setItem(INSTALLED_KEY, "1");
       localStorage.setItem(PROMPT_SEEN_KEY, "1");
     } catch {}
+    reportPwaInstall(lastInstallSource);
     notify();
   });
 
@@ -93,6 +134,7 @@ function initListeners() {
           localStorage.setItem(INSTALLED_KEY, "1");
           localStorage.setItem(PROMPT_SEEN_KEY, "1");
         } catch {}
+        reportPwaInstall(lastInstallSource);
         notify();
       }
     });
@@ -136,37 +178,42 @@ export function usePwaInstall() {
     notify();
   }, []);
 
-  const triggerInstall = useCallback(async (): Promise<"accepted" | "dismissed" | "ios" | "unavailable"> => {
-    sharedPromptSeen = true;
-    try {
-      localStorage.setItem(PROMPT_SEEN_KEY, "1");
-    } catch {}
+  const triggerInstall = useCallback(
+    async (source: PwaInstallSource = "browser"): Promise<"accepted" | "dismissed" | "ios" | "unavailable"> => {
+      lastInstallSource = source;
+      sharedPromptSeen = true;
+      try {
+        localStorage.setItem(PROMPT_SEEN_KEY, "1");
+      } catch {}
 
-    if (sharedDeferredPrompt) {
-      const promptEvent = sharedDeferredPrompt;
-      sharedDeferredPrompt = null;
-      notify();
-      await promptEvent.prompt();
-      const choice = await promptEvent.userChoice;
-      if (choice.outcome === "accepted") {
-        sharedIsInstalled = true;
-        try {
-          localStorage.setItem(INSTALLED_KEY, "1");
-        } catch {}
+      if (sharedDeferredPrompt) {
+        const promptEvent = sharedDeferredPrompt;
+        sharedDeferredPrompt = null;
+        notify();
+        await promptEvent.prompt();
+        const choice = await promptEvent.userChoice;
+        if (choice.outcome === "accepted") {
+          sharedIsInstalled = true;
+          try {
+            localStorage.setItem(INSTALLED_KEY, "1");
+          } catch {}
+          reportPwaInstall(source);
+        }
+        notify();
+        return choice.outcome;
       }
-      notify();
-      return choice.outcome;
-    }
 
-    if (detectIsIos() && !sharedIsInstalled) {
-      sharedIosGuideOpen = true;
-      notify();
-      return "ios";
-    }
+      if (detectIsIos() && !sharedIsInstalled) {
+        sharedIosGuideOpen = true;
+        notify();
+        return "ios";
+      }
 
-    notify();
-    return "unavailable";
-  }, []);
+      notify();
+      return "unavailable";
+    },
+    []
+  );
 
   return {
     isInstalled,
