@@ -113,30 +113,35 @@ export function BuyMePaneerFooter() {
 
   return (
     <>
-      <footer className="mt-14 border-t border-[hsl(var(--border)/.6)] py-8 text-center sm:py-10" data-testid="footer-buy-me-paneer">
-        <div className="mx-auto max-w-md px-4">
-          <p className="text-xs leading-relaxed text-[hsl(var(--muted-foreground))] sm:text-sm">
-            Found Nexora useful?
-            <br className="sm:hidden" /> You can buy me some paneer as a little thank you. ❤️
+      <footer
+        className="mt-14 flex w-full flex-col overflow-hidden border-t border-[hsl(var(--border)/.6)] bg-[hsl(var(--background))]"
+        data-testid="footer-buy-me-paneer"
+      >
+        {/* Upper Tier: Centered Editorial Footer Copy */}
+        <div className="relative z-10 mx-auto flex w-full max-w-2xl flex-col items-center px-6 pt-10 pb-2 text-center sm:pt-12">
+          <p className="max-w-md text-sm font-medium leading-relaxed text-[hsl(var(--foreground)/.9)] sm:text-[15px]">
+            Found Nexora useful? You can buy me some paneer as a little thank you.{" "}
+            <span role="img" aria-label="heart">❤️</span>
           </p>
-          <div className="mt-3">
+
+          <div className="mt-4">
             <button
               type="button"
               onClick={() => setOpen(true)}
-              className="focus-ring inline-flex items-center gap-1.5 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 py-2 text-xs font-bold text-[hsl(var(--foreground))] shadow-xs transition-all hover:border-[hsl(var(--secondary))] hover:bg-[hsl(var(--secondary))] hover:text-[hsl(var(--secondary-foreground))] cursor-pointer active:scale-95"
+              className="focus-ring inline-flex items-center gap-2 rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-6 py-2.5 text-xs font-bold text-[hsl(var(--foreground))] shadow-md transition-all hover:border-[hsl(var(--secondary))] hover:bg-[hsl(var(--secondary))] hover:text-[hsl(var(--secondary-foreground))] hover:shadow-lg cursor-pointer active:scale-95 sm:text-[13px]"
               data-testid="button-buy-me-paneer-trigger"
             >
               <span role="img" aria-label="cheese">🧀</span> Buy Me Paneer
             </button>
           </div>
 
-          <div className="mt-6 pt-4 border-t border-[hsl(var(--border)/.3)] flex items-center justify-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
+          <div className="mt-7 flex items-center justify-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
             <span>Founded by</span>
             <a
               href="https://www.instagram.com/keshava_5/"
               target="_blank"
               rel="noopener noreferrer"
-              className="focus-ring inline-flex items-center gap-1.5 font-semibold text-[hsl(var(--foreground))] rounded-md px-1.5 py-0.5 transition-colors hover:text-[hsl(var(--secondary))] group"
+              className="focus-ring group inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 font-semibold text-[hsl(var(--foreground))] transition-colors hover:text-[hsl(var(--secondary))]"
               aria-label="Visit Keshava on Instagram"
               data-testid="link-founder-instagram"
             >
@@ -147,22 +152,37 @@ export function BuyMePaneerFooter() {
             </a>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-            <Link href="/privacy" className="hover:text-[hsl(var(--foreground))] hover:underline transition-colors" data-testid="footer-link-privacy">
+          <nav
+            aria-label="Footer Legal Links"
+            className="mt-3 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-xs text-[hsl(var(--muted-foreground))]"
+          >
+            <Link href="/privacy" className="transition-colors hover:text-[hsl(var(--foreground))] hover:underline" data-testid="footer-link-privacy">
               Privacy Policy
             </Link>
-            <span aria-hidden="true" className="opacity-40">•</span>
-            <Link href="/terms" className="hover:text-[hsl(var(--foreground))] hover:underline transition-colors" data-testid="footer-link-terms">
-              Terms & Fair Use Disclaimer
+            <span aria-hidden="true" className="opacity-40">&middot;</span>
+            <Link href="/terms" className="transition-colors hover:text-[hsl(var(--foreground))] hover:underline" data-testid="footer-link-terms">
+              Terms &amp; Fair Use Disclaimer
             </Link>
-            <span aria-hidden="true" className="opacity-40">•</span>
-            <Link href="/contribute" className="hover:text-[hsl(var(--foreground))] hover:underline transition-colors">
+            <span aria-hidden="true" className="opacity-40">&middot;</span>
+            <Link href="/contribute" className="transition-colors hover:text-[hsl(var(--foreground))] hover:underline">
               Contribute
             </Link>
-          </div>
-          <p className="mt-3 text-[10px] text-[hsl(var(--muted-foreground)/.7)]">
-            Unofficial student academic hub • Educational fair-use repository
+          </nav>
+
+          <p className="mt-2.5 text-[11px] text-[hsl(var(--muted-foreground)/.75)]">
+            Unofficial student academic hub &middot; Educational fair-use repository
           </p>
+        </div>
+
+        {/* Lower Tier: Full-Bleed Cobalt-Blue Etched Campus Panorama */}
+        <div className="relative -mt-6 w-full select-none overflow-hidden sm:-mt-14 md:-mt-20">
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-16 bg-gradient-to-b from-[hsl(var(--background))] to-transparent sm:h-24" />
+          <img
+            src="/images/campus_panorama.jpg"
+            alt="Monochrome cobalt-blue pen-and-ink etched panoramic illustration of the college campus"
+            loading="lazy"
+            className="block h-auto w-full object-cover object-bottom"
+          />
         </div>
       </footer>
 
