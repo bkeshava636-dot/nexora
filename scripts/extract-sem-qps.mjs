@@ -65,10 +65,16 @@ function normalizeText(text) {
 }
 
 function extractCourseCode(text) {
-  // Matches VTU/BITM old & new scheme codes like 18CS32, 21CS32, 22CS32, BCS304, BMATS101
-  const m = String(text || "")
-    .toUpperCase()
-    .match(/\b(\d{2}[A-Z]{2,4}\d{2,3}[A-Z]?|B[A-Z]{2,4}\d{2,3}[A-Z]?)\b/);
+  const upper = String(text || "").toUpperCase();
+  // Match BITM/VTU course codes including:
+  //   1-1-1BECE205-July 2026.pdf -> 1BECE205
+  //   1-2-1BESC104-204B - July 2026.pdf -> 1BESC104-204B
+  //   2-2-1PBPHYS102-202-July 2026.pdf -> 1PBPHYS102-202
+  //   1-1-22CSAICACD43-July 2026.pdf -> 22CSAICACD43
+  //   1-1-22CD42-July 2026.pdf -> 22CD42
+  const m = upper.match(
+    /(?:^|[\s._/-])((?:1P?B[A-Z]{2,6}\d{3}[A-Z]?(?:-\d{3}[A-Z]?)?)|(?:\d{2}[A-Z]{2,10}\d{2,3}[A-Z]?)|(?:B[A-Z]{2,6}\d{3}[A-Z]?))(?=$|[\s._/-])/
+  );
   return m ? m[1] : null;
 }
 
