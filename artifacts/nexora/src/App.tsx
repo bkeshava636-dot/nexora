@@ -17,6 +17,8 @@ import { AdminMarketplace } from "@/components/admin-marketplace";
 import { FeatureAnnouncementBanner } from "@/components/feature-announcement-banner";
 import { ProceduresPage } from "@/components/procedures-page";
 import { AdminProcedures } from "@/components/admin-procedures";
+import { PwaInstallPrompt } from "@/components/pwa-install-prompt";
+import { usePwaInstall } from "@/hooks/use-pwa-install";
 const AdminAnalytics = lazy(() => import("@/components/admin-analytics").then((m) => ({ default: m.AdminAnalytics })));
 import { AnalyticsTracker, setStudentAcademicContext } from "@/components/analytics-tracker";
 import { getAvailableExamYears, getPopularExamYears } from "@/lib/academic-years";
@@ -308,6 +310,8 @@ function Shell({ children }: { children: ReactNode }) {
   const [location] = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const { canShowInstallButton, triggerInstall } = usePwaInstall();
+  const isAdminOrLogin = location.startsWith("/admin") || location.startsWith("/login");
   const nav = [
     { href: "/", label: "Home", icon: LayoutDashboard },
     { href: "/resources", label: "Resource library", icon: LibraryBig },
@@ -346,6 +350,20 @@ function Shell({ children }: { children: ReactNode }) {
         <div className="md:hidden"><Logo compact /></div>
         <div className="hidden md:block"><p className="text-xs font-semibold text-[hsl(var(--muted-foreground))]">{location.startsWith("/admin") ? "Nexora workspace / Admin" : "Nexora workspace"}</p></div>
         <div className="flex items-center gap-2">
+          {!isAdminOrLogin && canShowInstallButton && (
+            <button
+              type="button"
+              onClick={() => {
+                void triggerInstall();
+              }}
+              className="focus-ring inline-flex items-center gap-1.5 rounded-xl bg-[hsl(var(--primary))] px-3 py-2 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs transition-opacity hover:opacity-90 cursor-pointer"
+              aria-label="Download Nexora App"
+              data-testid="button-header-pwa-install"
+            >
+              <Download size={14} />
+              <span className="hidden sm:inline">Download App</span>
+            </button>
+          )}
           <Link href="/admin" className="focus-ring hidden items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] sm:flex" data-testid="link-admin"><ShieldCheck size={15} /> Admin view</Link>
           <button type="button" onClick={() => setMobileOpen(!mobileOpen)} className="focus-ring rounded-lg p-2 md:hidden" aria-label="Open navigation" data-testid="button-open-navigation">{mobileOpen ? <X size={20} /> : <Menu size={20} />}</button>
           <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[hsl(var(--primary))] text-xs font-bold text-[hsl(var(--primary-foreground))]" aria-label="Student profile" data-testid="avatar-student">AK</div>
@@ -13024,7 +13042,7 @@ function AppRouter() {
 }
 
 function App() {
-  return <QueryClientProvider client={queryClient}><AuthProvider><TooltipProvider><WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}><AnalyticsTracker /><Shell><AppRouter /></Shell></WouterRouter><ApiWakeOverlay /><Toaster /></TooltipProvider></AuthProvider></QueryClientProvider>;
+  return <QueryClientProvider client={queryClient}><AuthProvider><TooltipProvider><WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}><AnalyticsTracker /><Shell><AppRouter /></Shell></WouterRouter><ApiWakeOverlay /><PwaInstallPrompt /><Toaster /></TooltipProvider></AuthProvider></QueryClientProvider>;
 }
 
 export default App;
