@@ -16,6 +16,7 @@
  *   --limit=N       Maximum number of ZIP archives to process (default: 2)
  *   --zip-id=ID     Process only a specific semester_qps.id
  *   --upload-drive  Upload extracted PDFs to Google Drive via Nexora's Apps Script uploader
+ *   --use-ocr       Use Gemini Vision OCR fallback for scanned PDFs with no selectable title (requires GEMINI_API_KEY)
  *   --commit        Insert matched papers into qp_import_queue for admin review (never auto-publishes!)
  */
 
@@ -37,6 +38,8 @@ const LIMIT = Math.max(1, Number(getArg("limit") || 2));
 const ZIP_ID = getArg("zip-id") ? Number(getArg("zip-id")) : null;
 const COMMIT = hasFlag("commit");
 const UPLOAD_DRIVE = hasFlag("upload-drive");
+const USE_OCR = hasFlag("use-ocr") || Boolean(process.env.GEMINI_API_KEY);
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim().replace(/^["']|["']$/g, "");
 const DRY_RUN = hasFlag("dry-run") || !COMMIT;
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024; // 25 MB per PDF safety cap
@@ -85,10 +88,11 @@ function unescapePdfString(str) {
 }
 
 function collapseKerningSpaces(text) {
-  // Fixes PDF kerning splits like "J uly 202 6" -> "July 2026", "C SE" -> "CSE"
+  // Fixes PDF kerning splits like "J uly 202 6" -> "July 2026", "C SE" -> "CSE", "F Undamentals" -> "Fundamentals"
   return text
     .replace(/\b(20\d)\s+(\d)\b/g, "$1$2")
     .replace(/\b([A-Za-z])\s+([A-Za-z])\s+([A-Za-z])\b/g, "$1$2$3")
+    .replace(/\b([A-Z])\s+([A-Z][a-z]{2,})\b/g, (_, a, b) => a + b.toLowerCase())
     .replace(/\bJ\s+uly\b/gi, "July")
     .replace(/\bJ\s+une\b/gi, "June")
     .replace(/\bJ\s+an\b/gi, "Jan")
@@ -97,6 +101,78 @@ function collapseKerningSpaces(text) {
     .replace(/\bS\s+emester\b/gi, "Semester")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function isReadableTitle(title) {
+  if (!title || title.length < 4) return false;
+  // Reject legacy non-Unicode font mojibake (common in Kannada Nudi/Baraha PDFs)
+  if (/[¸Àø£ß]/.test(title)) return false;
+  return /[a-zA-Z]{3,}/.test(title);
+}
+
+/**
+ * Gemini Vision OCR fallback for scanned PDFs or PDFs with unreadable headers.
+ * Called ONLY when zero-dependency text extraction returns no readable Subject Title.
+ */
+async function extractPdfHeaderWithGemini(fileBuf) {
+  if (!GEMINI_API_KEY || fileBuf.length > 8 * 1024 * 1024) {
+    return null;
+  }
+
+  const prompt =
+    'Read page 1 of this engineering exam question paper PDF. Return ONLY valid JSON with keys: {"title": string|null, "semester": string|null, "examSession": string|null}. Put the exact printed Subject Name (NOT the course code) in "title".';
+
+  const models = ["gemini-2.0-flash", "gemini-flash-latest", "gemini-1.5-flash"];
+  for (const model of models) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": GEMINI_API_KEY,
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { text: prompt },
+                {
+                  inline_data: {
+                    mime_type: "application/pdf",
+                    data: fileBuf.toString("base64"),
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0,
+            maxOutputTokens: 200,
+          },
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) continue;
+      const parsed = JSON.parse(jsonMatch[0]);
+      if (parsed && typeof parsed.title === "string" && parsed.title.trim()) {
+        return {
+          title: parsed.title.trim(),
+          semester: typeof parsed.semester === "string" ? parsed.semester.trim() : null,
+          examSession: typeof parsed.examSession === "string" ? parsed.examSession.trim() : null,
+        };
+      }
+    } catch {
+      // Try next fallback model silently
+    }
+  }
+  return null;
 }
 
 /**
@@ -427,7 +503,18 @@ async function main() {
         const sha256 = crypto.createHash("sha256").update(fileBuf).digest("hex");
 
         // Read REAL printed title, semester, and session from PDF page 1!
-        const header = extractPdfHeader(fileBuf);
+        let header = extractPdfHeader(fileBuf);
+        if (!isReadableTitle(header.title) && USE_OCR && GEMINI_API_KEY) {
+          const ocrHeader = await extractPdfHeaderWithGemini(fileBuf);
+          if (ocrHeader?.title) {
+            header = {
+              title: ocrHeader.title,
+              semester: ocrHeader.semester || header.semester,
+              examSession: ocrHeader.examSession || header.examSession,
+              rawHeader: "gemini_ocr",
+            };
+          }
+        }
         const detectedCode = extractCourseCode(fileName);
         const detectedTitle = header.title;
         const detectedSemester = header.semester || zip.semester || null;
