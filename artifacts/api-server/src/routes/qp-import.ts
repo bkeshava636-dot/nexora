@@ -345,6 +345,9 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (req, res) => 
 
   const maxItems = Math.min(Math.max(1, Number(req.body?.maxItems) || 10), 25);
   const tier = typeof req.body?.tier === "string" ? req.body.tier : "all";
+  const targetIds = Array.isArray(req.body?.ids)
+    ? req.body.ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : [];
 
   isScanningZip = true;
   try {
@@ -352,7 +355,9 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (req, res) => 
       eq(qpImportQueue.status, "pending"),
       or(isNull(qpImportQueue.googleDriveUrl), eq(qpImportQueue.googleDriveUrl, "")),
     ];
-    if (tier === "high") {
+    if (targetIds.length > 0) {
+      conditions.push(inArray(qpImportQueue.id, targetIds));
+    } else if (tier === "high") {
       conditions.push(gte(qpImportQueue.confidence, "0.900"));
     } else if (tier === "medium") {
       conditions.push(and(gte(qpImportQueue.confidence, "0.650"), lt(qpImportQueue.confidence, "0.900")));

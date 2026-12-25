@@ -135,6 +135,7 @@ export function AdminQpImport() {
   const [uploadToDrive, setUploadToDrive] = useState<boolean>(true);
   const [subjectOverrides, setSubjectOverrides] = useState<Record<number, number>>({});
   const [urlOverrides, setUrlOverrides] = useState<Record<number, string>>({});
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
   // Single shared Subject Picker Modal (prevents rendering 365 <option> nodes per row!)
   const [pickerItem, setPickerItem] = useState<QpImportItem | null>(null);
@@ -165,6 +166,7 @@ export function AdminQpImport() {
 
   useEffect(() => {
     setPage(1);
+    setSelectedIds(new Set());
   }, [activeTab, yearFilter, semesterFilter, branchFilter]);
 
   const { data: zipSources = [] } = useQuery<ZipSourceRow[]>({
@@ -192,48 +194,69 @@ export function AdminQpImport() {
     },
   });
 
-  const handleRetryMissingUploads = async (priorityTier: "high" | "all" = "high") => {
+  const handleRetryMissingUploads = async (
+    priorityTier: "high" | "all" = "high",
+    explicitIds?: number[]
+  ) => {
     stopRetryRef.current = false;
     let totalUploaded = 0;
     let totalFailed = 0;
     let lastError = "";
 
+    const queueIds = explicitIds && explicitIds.length > 0 ? [...explicitIds] : null;
+    const totalTarget = queueIds ? queueIds.length : counts.missingDrive;
+
     setRetryState({
       running: true,
       uploaded: 0,
       failed: 0,
-      remaining: counts.missingDrive,
+      remaining: totalTarget,
       lastError: "",
     });
 
     // Safe loop: upload 10 PDFs per request so Render never times out
     while (!stopRetryRef.current) {
       try {
+        let payload: { maxItems: number; tier: "high" | "all"; ids?: number[] };
+        if (queueIds) {
+          const chunk = queueIds.splice(0, 10);
+          if (chunk.length === 0) break;
+          payload = { maxItems: chunk.length, tier: "all", ids: chunk };
+        } else {
+          payload = { maxItems: 10, tier: priorityTier };
+        }
+
         const res = await customFetch<RetryBatchResult>("/api/admin/qp-import/retry-uploads", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ maxItems: 10, tier: priorityTier }),
+          body: JSON.stringify(payload),
         });
 
         totalUploaded += res.fixed;
         totalFailed += res.failed;
         if (res.errors?.length) lastError = res.errors[0];
 
+        const nextRemaining = queueIds ? queueIds.length : res.remaining;
         setRetryState({
-          running: res.remaining > 0 && res.fixed > 0,
+          running: nextRemaining > 0 && (queueIds ? true : res.fixed > 0),
           uploaded: totalUploaded,
           failed: totalFailed,
-          remaining: res.remaining,
+          remaining: nextRemaining,
           lastError,
         });
 
         queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
 
-        if (res.remaining === 0 || res.fixed === 0) break;
+        if (nextRemaining === 0) break;
+        if (!queueIds && res.fixed === 0) break;
       } catch (err) {
         lastError = (err as Error).message || "Request failed";
         break;
       }
+    }
+
+    if (explicitIds) {
+      setSelectedIds(new Set());
     }
 
     setRetryState((prev) =>
@@ -694,6 +717,91 @@ export function AdminQpImport() {
         ))}
       </div>
 
+      {/* Selection & Filtered Drive Upload Bar */}
+      {isPendingTab && allItems.length > 0 && (() => {
+        const filteredMissingIds = allItems
+          .filter((item) => !(urlOverrides[item.id] ?? item.googleDriveUrl))
+          .map((item) => item.id);
+        const selectedMissingIds = [...selectedIds].filter((id) =>
+          filteredMissingIds.includes(id)
+        );
+        const toggleSelectPage = () => {
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            const allOnPageSelected = pageItems.every((it) => next.has(it.id));
+            if (allOnPageSelected) {
+              pageItems.forEach((it) => next.delete(it.id));
+            } else {
+              pageItems.forEach((it) => next.add(it.id));
+            }
+            return next;
+          });
+        };
+
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleSelectPage}
+                className="focus-ring rounded-lg border border-[hsl(var(--border))] px-2.5 py-1.5 font-bold hover:bg-[hsl(var(--muted))] cursor-pointer"
+              >
+                {pageItems.every((it) => selectedIds.has(it.id))
+                  ? "Unselect Page"
+                  : `Select Page (${pageItems.length})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set(allItems.map((it) => it.id)))}
+                className="focus-ring rounded-lg border border-[hsl(var(--border))] px-2.5 py-1.5 font-semibold text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+              >
+                Select All Filtered ({allItems.length})
+              </button>
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="focus-ring rounded-lg px-2 py-1.5 font-bold text-[hsl(var(--primary))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+                >
+                  Clear ({selectedIds.size})
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedMissingIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={Boolean(retryState?.running) || Boolean(scanAllState?.running)}
+                  onClick={() => {
+                    void handleRetryMissingUploads("all", selectedMissingIds);
+                  }}
+                  className="focus-ring inline-flex items-center gap-1.5 rounded-xl bg-[hsl(var(--primary))] px-3.5 py-1.5 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  data-testid="button-upload-selected"
+                >
+                  <UploadCloud size={13} />
+                  Upload Selected ({selectedMissingIds.length})
+                </button>
+              )}
+              {filteredMissingIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={Boolean(retryState?.running) || Boolean(scanAllState?.running)}
+                  onClick={() => {
+                    void handleRetryMissingUploads("all", filteredMissingIds);
+                  }}
+                  className="focus-ring inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                  data-testid="button-upload-filtered"
+                >
+                  <UploadCloud size={13} />
+                  Upload Filtered ({filteredMissingIds.length})
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Paginated Cards (lightweight DOM — 20 items per page, zero duplicate <option> lists!) */}
       {isLoading ? (
         <div className="flex h-40 items-center justify-center rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
@@ -732,6 +840,22 @@ export function AdminQpImport() {
                 className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-3"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
+                  {item.status === "pending" && (
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.has(item.id)}
+                      onChange={() =>
+                        setSelectedIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(item.id)) next.delete(item.id);
+                          else next.add(item.id);
+                          return next;
+                        })
+                      }
+                      aria-label={`Select ${item.detectedTitle || item.fileName}`}
+                      className="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[hsl(var(--primary))]"
+                    />
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="text-sm font-bold text-[hsl(var(--foreground))] truncate">
