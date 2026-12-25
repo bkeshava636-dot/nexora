@@ -424,17 +424,20 @@ async function uploadPdfToDrive(filePath, fileName) {
   const fileBuffer = fs.readFileSync(filePath);
   const res = await fetch(DRIVE_UPLOAD_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
     body: JSON.stringify({
+      fileBase64: fileBuffer.toString("base64"),
       fileName,
       mimeType: "application/pdf",
-      base64: fileBuffer.toString("base64"),
     }),
   });
   if (!res.ok) throw new Error(`Drive upload failed with HTTP ${res.status}`);
   const data = await res.json();
-  if (!data?.url && !data?.fileUrl) throw new Error("Drive uploader returned no URL");
-  return data.url || data.fileUrl;
+  const url = data?.fileUrl || data?.url;
+  if ((data?.status && data.status !== "success") || !url) {
+    throw new Error(data?.message || "Drive uploader returned no URL");
+  }
+  return url;
 }
 
 async function main() {

@@ -421,21 +421,21 @@ export function matchSubjectByTitle(
 export async function uploadPdfToGoogleDrive(pdfBuf: Buffer, fileName: string): Promise<string> {
   const res = await fetch(DEFAULT_DRIVE_UPLOAD_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
     body: JSON.stringify({
+      fileBase64: pdfBuf.toString("base64"),
       fileName,
       mimeType: "application/pdf",
-      base64: pdfBuf.toString("base64"),
     }),
     signal: AbortSignal.timeout(45000),
   });
   if (!res.ok) {
     throw new Error(`Drive upload HTTP ${res.status}`);
   }
-  const data = (await res.json()) as { url?: string; fileUrl?: string; error?: string };
-  const url = data?.url || data?.fileUrl;
-  if (!url) {
-    throw new Error(data?.error || "Google Drive uploader returned no URL");
+  const data = (await res.json()) as { status?: string; url?: string; fileUrl?: string; message?: string; error?: string };
+  const url = data?.fileUrl || data?.url;
+  if ((data?.status && data.status !== "success") || !url) {
+    throw new Error(data?.message || data?.error || "Google Drive uploader returned no URL");
   }
   return url;
 }

@@ -9,6 +9,8 @@ import {
   Sparkles,
   AlertTriangle,
   HelpCircle,
+  UploadCloud,
+  Filter,
 } from "lucide-react";
 import { customFetch } from "@workspace/api-client-react";
 import { toast } from "@/hooks/use-toast";
@@ -37,6 +39,28 @@ interface QpImportItem {
   googleDriveUrl: string | null;
   status: "pending" | "approved" | "skipped";
   publishedResourceId: number | null;
+  sourceDepartment?: string;
+  sourceSemester?: string;
+  sourceYearNum?: number | null;
+  sourceSemNum?: number | null;
+  sourceBranchLabel?: string;
+}
+
+interface SubjectMeta {
+  id: number;
+  name: string;
+  semesterId: number;
+  semesterName: string;
+  semNum: number | null;
+  yearNum: number | null;
+  branchShortName: string;
+  branchName: string;
+}
+
+interface BranchRow {
+  id: number;
+  name: string;
+  shortName: string;
 }
 
 interface QpImportResponse {
@@ -48,13 +72,10 @@ interface QpImportResponse {
     low: number;
     approved: number;
     skipped: number;
+    missingDrive: number;
   };
-}
-
-interface SubjectRow {
-  id: number;
-  name: string;
-  semesterId: number;
+  subjectsMeta: SubjectMeta[];
+  branches: BranchRow[];
 }
 
 interface ZipSourceRow {
@@ -85,6 +106,9 @@ type TabKey = "high" | "medium" | "low" | "approved" | "skipped";
 export function AdminQpImport() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<TabKey>("high");
+  const [yearFilter, setYearFilter] = useState<string>("all");
+  const [semesterFilter, setSemesterFilter] = useState<string>("all");
+  const [branchFilter, setBranchFilter] = useState<string>("all");
   const [selectedZipId, setSelectedZipId] = useState<string>("");
   const [uploadToDrive, setUploadToDrive] = useState<boolean>(true);
   const [subjectOverrides, setSubjectOverrides] = useState<Record<number, number>>({});
@@ -123,11 +147,33 @@ export function AdminQpImport() {
       else setActiveTab("low");
       toast({
         title: `Scanned ${res.pdfsFound} PDF(s) from ZIP`,
-        description: `Queued ${res.queuedNew} new (${res.highConfidence} high, ${res.needsCheck} check, ${res.unmatched} unmatched) • ${res.skippedDuplicate} duplicates skipped${uploadToDrive ? ` • ${res.uploadedToDrive} uploaded to Drive` : ""}.`,
+        description: `Queued ${res.queuedNew} new (${res.highConfidence} high, ${res.needsCheck} check, ${res.unmatched} unmatched) • ${res.skippedDuplicate} duplicates skipped${uploadToDrive ? ` • ${res.uploadedToDrive} uploaded to Drive` : ""}${res.uploadErrors.length > 0 ? ` • Upload note: ${res.uploadErrors[0]}` : ""}.`,
       });
     },
     onError: (err: Error) => {
       toast({ title: "ZIP Scan Failed", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const retryUploadsMutation = useMutation({
+    mutationFn: () =>
+      customFetch<{ fixed: number; failed: number; errors: string[] }>(
+        "/api/admin/qp-import/retry-uploads",
+        { method: "POST" }
+      ),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
+      toast({
+        title: `Uploaded ${res.fixed} missing PDF(s) to Drive`,
+        description:
+          res.failed > 0
+            ? `${res.failed} failed${res.errors[0] ? `: ${res.errors[0]}` : ""}`
+            : "All queued papers now have Drive links and are ready to approve!",
+        variant: res.failed > 0 && res.fixed === 0 ? "destructive" : "default",
+      });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Drive Upload Retry Failed", description: err.message, variant: "destructive" });
     },
   });
 
@@ -201,22 +247,32 @@ export function AdminQpImport() {
   };
 
   const { data, isLoading } = useQuery<QpImportResponse>({
-    queryKey: ["/api/admin/qp-import", statusParam, tierParam],
-    queryFn: () =>
-      customFetch<QpImportResponse>(
-        `/api/admin/qp-import?status=${encodeURIComponent(statusParam)}&tier=${encodeURIComponent(tierParam)}`
-      ),
+    queryKey: ["/api/admin/qp-import", statusParam, tierParam, yearFilter, semesterFilter, branchFilter],
+    queryFn: () => {
+      const params = new URLSearchParams({
+        status: statusParam,
+        tier: tierParam,
+        year: yearFilter,
+        semester: semesterFilter,
+        branch: branchFilter,
+      });
+      return customFetch<QpImportResponse>(`/api/admin/qp-import?${params.toString()}`);
+    },
   });
 
-  const { data: subjects = [] } = useQuery<SubjectRow[]>({
-    queryKey: ["/api/subjects"],
-    queryFn: () => customFetch<SubjectRow[]>("/api/subjects"),
-  });
+  const subjectsMeta = data?.subjectsMeta ?? [];
+  const branches = data?.branches ?? [];
 
-  const sortedSubjects = useMemo(
-    () => [...subjects].sort((a, b) => a.name.localeCompare(b.name)),
-    [subjects]
-  );
+  const filteredDropdownSubjects = useMemo(() => {
+    return subjectsMeta.filter((s) => {
+      if (yearFilter !== "all" && s.yearNum && String(s.yearNum) !== yearFilter) return false;
+      if (semesterFilter !== "all" && s.semNum && String(s.semNum) !== semesterFilter) return false;
+      if (branchFilter !== "all" && s.branchShortName.toUpperCase() !== branchFilter.toUpperCase()) return false;
+      return true;
+    });
+  }, [subjectsMeta, yearFilter, semesterFilter, branchFilter]);
+
+  const dropdownSubjects = filteredDropdownSubjects.length > 0 ? filteredDropdownSubjects : subjectsMeta;
 
   const approveMutation = useMutation({
     mutationFn: ({ id, subjectId, googleDriveUrl }: { id: number; subjectId?: number; googleDriveUrl?: string }) =>
@@ -273,7 +329,15 @@ export function AdminQpImport() {
   });
 
   const items = data?.items ?? [];
-  const counts = data?.counts ?? { pending: 0, high: 0, medium: 0, low: 0, approved: 0, skipped: 0 };
+  const counts = data?.counts ?? {
+    pending: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    approved: 0,
+    skipped: 0,
+    missingDrive: 0,
+  };
 
   const tabs: Array<{ key: TabKey; label: string; count: number }> = [
     { key: "high", label: "High Confidence", count: counts.high },
@@ -285,7 +349,7 @@ export function AdminQpImport() {
 
   const bulkEligibleIds =
     activeTab === "high"
-      ? items.filter((item) => item.suggestedSubjectId && item.googleDriveUrl).map((item) => item.id)
+      ? items.filter((item) => item.suggestedSubjectId && (urlOverrides[item.id] ?? item.googleDriveUrl)).map((item) => item.id)
       : [];
 
   return (
@@ -319,6 +383,32 @@ export function AdminQpImport() {
           </button>
         )}
       </div>
+
+      {/* Warning banner when earlier scans had missing Google Drive URLs */}
+      {counts.missingDrive > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs">
+          <div className="flex items-center gap-2.5 text-amber-900 dark:text-amber-200">
+            <AlertTriangle size={16} className="shrink-0" />
+            <span>
+              <strong>{counts.missingDrive} queued paper(s)</strong> are missing their Google Drive link — that&apos;s why the <strong>Approve</strong> button is disabled for them. Click the button to upload them to Google Drive now.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={retryUploadsMutation.isPending || Boolean(scanAllState?.running)}
+            onClick={() => retryUploadsMutation.mutate()}
+            className="focus-ring inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+            data-testid="button-retry-drive-uploads"
+          >
+            {retryUploadsMutation.isPending ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <UploadCloud size={14} />
+            )}
+            {retryUploadsMutation.isPending ? "Uploading..." : `Upload Missing PDFs (${counts.missingDrive})`}
+          </button>
+        </div>
+      )}
 
       {/* One-Click Server ZIP Scanner */}
       <div className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 sm:p-5">
@@ -436,9 +526,68 @@ export function AdminQpImport() {
             </div>
           </div>
         )}
-        <p className="mt-2 text-[11px] text-[hsl(var(--muted-foreground))]">
-          Processes 1 ZIP at a time directly on the server: reads the printed Subject Title inside each PDF (with Gemini Vision OCR fallback for scanned PDFs), skips duplicates automatically, and queues papers for review below.
-        </p>
+      </div>
+
+      {/* Year / Semester / Branch Filters */}
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card)/.7)] p-3">
+        <span className="inline-flex items-center gap-1.5 px-2 text-xs font-bold text-[hsl(var(--muted-foreground))]">
+          <Filter size={13} /> Filter:
+        </span>
+        <select
+          value={yearFilter}
+          onChange={(e) => setYearFilter(e.target.value)}
+          className="input-style h-9 text-xs font-semibold"
+          data-testid="filter-qp-year"
+        >
+          <option value="all">All Years</option>
+          <option value="1">1st Year</option>
+          <option value="2">2nd Year</option>
+          <option value="3">3rd Year</option>
+          <option value="4">4th Year</option>
+        </select>
+
+        <select
+          value={semesterFilter}
+          onChange={(e) => setSemesterFilter(e.target.value)}
+          className="input-style h-9 text-xs font-semibold"
+          data-testid="filter-qp-semester"
+        >
+          <option value="all">All Semesters</option>
+          {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+            <option key={n} value={String(n)}>
+              {n}
+              {n === 1 ? "st" : n === 2 ? "nd" : n === 3 ? "rd" : "th"} Semester
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={branchFilter}
+          onChange={(e) => setBranchFilter(e.target.value)}
+          className="input-style h-9 text-xs font-semibold"
+          data-testid="filter-qp-branch"
+        >
+          <option value="all">All Branches</option>
+          {branches.map((b) => (
+            <option key={b.id} value={b.shortName}>
+              {b.shortName} — {b.name}
+            </option>
+          ))}
+        </select>
+
+        {(yearFilter !== "all" || semesterFilter !== "all" || branchFilter !== "all") && (
+          <button
+            type="button"
+            onClick={() => {
+              setYearFilter("all");
+              setSemesterFilter("all");
+              setBranchFilter("all");
+            }}
+            className="focus-ring rounded-lg px-2.5 py-1.5 text-xs font-bold text-[hsl(var(--primary))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+          >
+            Clear Filters
+          </button>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-2">
@@ -466,9 +615,9 @@ export function AdminQpImport() {
       ) : items.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[hsl(var(--border))] bg-[hsl(var(--card)/.5)] p-10 text-center">
           <FileArchive size={28} className="mx-auto text-[hsl(var(--muted-foreground))]" />
-          <p className="mt-3 text-sm font-bold text-[hsl(var(--foreground))]">No papers in this tab</p>
+          <p className="mt-3 text-sm font-bold text-[hsl(var(--foreground))]">No papers match these filters</p>
           <p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-            Run <code className="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5">node scripts/extract-sem-qps.mjs</code> to populate extracted papers from your official SEM ZIP files.
+            Try clearing your Year / Semester / Branch filters or scan a ZIP above.
           </p>
         </div>
       ) : (
@@ -477,6 +626,11 @@ export function AdminQpImport() {
             const conf = Number(item.confidence || 0);
             const selectedSubjectId = subjectOverrides[item.id] ?? item.suggestedSubjectId ?? "";
             const driveUrlValue = urlOverrides[item.id] ?? item.googleDriveUrl ?? "";
+            const missingReason = !selectedSubjectId
+              ? "Select a target subject"
+              : !driveUrlValue
+              ? "Missing Google Drive URL"
+              : null;
             const badgeColor =
               conf >= 0.9
                 ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
@@ -505,11 +659,25 @@ export function AdminQpImport() {
                         )}
                         {Math.round(conf * 100)}% Match
                       </span>
+                      {item.sourceYearNum && (
+                        <span className="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
+                          Year {item.sourceYearNum}
+                        </span>
+                      )}
+                      {item.sourceSemNum && (
+                        <span className="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
+                          Sem {item.sourceSemNum}
+                        </span>
+                      )}
+                      {item.sourceBranchLabel && (
+                        <span className="rounded-full bg-[hsl(var(--primary)/.1)] px-2 py-0.5 text-[10px] font-bold text-[hsl(var(--primary))]">
+                          {item.sourceBranchLabel}
+                        </span>
+                      )}
                     </div>
                     <p className="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
                       File: <span className="font-mono">{item.fileName}</span>
                       {item.detectedExamSession ? ` • Session: ${item.detectedExamSession}` : ""}
-                      {item.detectedSemester ? ` • Sem: ${item.detectedSemester}` : ""}
                       {item.matchReason ? ` • ${item.matchReason}` : ""}
                     </p>
                   </div>
@@ -527,73 +695,84 @@ export function AdminQpImport() {
                 </div>
 
                 {item.status === "pending" && (
-                  <div className="grid gap-2 sm:grid-cols-12 sm:items-end">
-                    <div className="sm:col-span-5">
-                      <label className="mb-1 block text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
-                        Target Subject
-                      </label>
-                      <select
-                        value={selectedSubjectId}
-                        onChange={(e) =>
-                          setSubjectOverrides((prev) => ({
-                            ...prev,
-                            [item.id]: Number(e.target.value),
-                          }))
-                        }
-                        className="input-style h-9 w-full text-xs"
-                      >
-                        <option value="">Select subject...</option>
-                        {sortedSubjects.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                  <div className="space-y-1.5">
+                    <div className="grid gap-2 sm:grid-cols-12 sm:items-end">
+                      <div className="sm:col-span-5">
+                        <label className="mb-1 block text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
+                          Target Subject
+                        </label>
+                        <select
+                          value={selectedSubjectId}
+                          onChange={(e) =>
+                            setSubjectOverrides((prev) => ({
+                              ...prev,
+                              [item.id]: Number(e.target.value),
+                            }))
+                          }
+                          className="input-style h-9 w-full text-xs"
+                        >
+                          <option value="">Select subject...</option>
+                          {dropdownSubjects.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name}
+                              {s.branchShortName || s.semNum
+                                ? ` (${[s.branchShortName, s.semNum ? `Sem ${s.semNum}` : ""].filter(Boolean).join(" · ")})`
+                                : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
-                    <div className="sm:col-span-4">
-                      <label className="mb-1 block text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
-                        Google Drive URL
-                      </label>
-                      <input
-                        type="url"
-                        value={driveUrlValue}
-                        onChange={(e) =>
-                          setUrlOverrides((prev) => ({
-                            ...prev,
-                            [item.id]: e.target.value,
-                          }))
-                        }
-                        placeholder="https://drive.google.com/..."
-                        className="input-style h-9 w-full text-xs"
-                      />
-                    </div>
+                      <div className="sm:col-span-4">
+                        <label className="mb-1 block text-[10px] font-bold text-[hsl(var(--muted-foreground))]">
+                          Google Drive URL
+                        </label>
+                        <input
+                          type="url"
+                          value={driveUrlValue}
+                          onChange={(e) =>
+                            setUrlOverrides((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Paste link or click Upload Missing PDFs"
+                          className="input-style h-9 w-full text-xs"
+                        />
+                      </div>
 
-                    <div className="flex items-center gap-2 sm:col-span-3 sm:justify-end">
-                      <button
-                        type="button"
-                        disabled={!selectedSubjectId || !driveUrlValue || approveMutation.isPending}
-                        onClick={() =>
-                          approveMutation.mutate({
-                            id: item.id,
-                            subjectId: Number(selectedSubjectId),
-                            googleDriveUrl: driveUrlValue,
-                          })
-                        }
-                        className="focus-ring inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                      >
-                        <CheckCircle2 size={13} /> Approve
-                      </button>
-                      <button
-                        type="button"
-                        disabled={skipMutation.isPending}
-                        onClick={() => skipMutation.mutate(item.id)}
-                        className="focus-ring inline-flex h-9 items-center gap-1 rounded-xl border border-[hsl(var(--border))] px-2.5 text-xs font-semibold text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
-                        title="Skip this paper"
-                      >
-                        <SkipForward size={13} />
-                      </button>
+                      <div className="flex items-center gap-2 sm:col-span-3 sm:justify-end">
+                        <button
+                          type="button"
+                          disabled={Boolean(missingReason) || approveMutation.isPending}
+                          title={missingReason || "Approve and publish this PYQ"}
+                          onClick={() =>
+                            approveMutation.mutate({
+                              id: item.id,
+                              subjectId: Number(selectedSubjectId),
+                              googleDriveUrl: driveUrlValue,
+                            })
+                          }
+                          className="focus-ring inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                        >
+                          <CheckCircle2 size={13} /> Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={skipMutation.isPending}
+                          onClick={() => skipMutation.mutate(item.id)}
+                          className="focus-ring inline-flex h-9 items-center gap-1 rounded-xl border border-[hsl(var(--border))] px-2.5 text-xs font-semibold text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] cursor-pointer"
+                          title="Skip this paper"
+                        >
+                          <SkipForward size={13} />
+                        </button>
+                      </div>
                     </div>
+                    {missingReason && (
+                      <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                        {missingReason} to enable Approve.
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { and, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import {
   branches,
   db,
@@ -208,6 +208,9 @@ router.get("/admin/qp-import", requireAdmin, async (req, res) => {
   try {
     const status = typeof req.query.status === "string" ? req.query.status : "pending";
     const tier = typeof req.query.tier === "string" ? req.query.tier : "all";
+    const filterYear = typeof req.query.year === "string" && req.query.year !== "all" ? Number(req.query.year) : null;
+    const filterSem = typeof req.query.semester === "string" && req.query.semester !== "all" ? Number(req.query.semester) : null;
+    const filterBranch = typeof req.query.branch === "string" && req.query.branch !== "all" ? req.query.branch.trim().toUpperCase() : null;
 
     const conditions = [];
     if (status && status !== "all") {
@@ -222,27 +225,97 @@ router.get("/admin/qp-import", requireAdmin, async (req, res) => {
     }
 
     const where = conditions.length > 0 ? and(...conditions) : undefined;
-    const rows = await db
-      .select()
-      .from(qpImportQueue)
-      .where(where)
-      .orderBy(desc(qpImportQueue.confidence), desc(qpImportQueue.createdAt))
-      .limit(200);
+    const [rows, allZips, allSubjects, allSemesters, allYears, allBranches, countArr] = await Promise.all([
+      db
+        .select()
+        .from(qpImportQueue)
+        .where(where)
+        .orderBy(desc(qpImportQueue.confidence), desc(qpImportQueue.createdAt))
+        .limit(500),
+      db.select().from(semesterQps),
+      db.select().from(subjects),
+      db.select().from(semesters),
+      db.select().from(years),
+      db.select().from(branches).where(eq(branches.isActive, true)),
+      db
+        .select({
+          pending: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending')::int`,
+          high: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} >= 0.900)::int`,
+          medium: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} >= 0.650 and ${qpImportQueue.confidence} < 0.900)::int`,
+          low: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} < 0.650)::int`,
+          approved: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'approved')::int`,
+          skipped: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'skipped')::int`,
+          missingDrive: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and (${qpImportQueue.googleDriveUrl} is null or ${qpImportQueue.googleDriveUrl} = ''))::int`,
+        })
+        .from(qpImportQueue),
+    ]);
 
-    const [countRows] = await db
-      .select({
-        pending: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending')::int`,
-        high: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} >= 0.900)::int`,
-        medium: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} >= 0.650 and ${qpImportQueue.confidence} < 0.900)::int`,
-        low: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'pending' and ${qpImportQueue.confidence} < 0.650)::int`,
-        approved: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'approved')::int`,
-        skipped: sql<number>`count(*) filter (where ${qpImportQueue.status} = 'skipped')::int`,
+    const zipMap = new Map(allZips.map((z) => [z.id, z]));
+    const branchMap = new Map(allBranches.map((b) => [b.id, b]));
+    const yearMap = new Map(allYears.map((y) => [y.id, y]));
+    const semMap = new Map(allSemesters.map((s) => [s.id, s]));
+
+    const subjectsMeta = allSubjects
+      .map((s) => {
+        const sem = semMap.get(s.semesterId);
+        const yr = sem ? yearMap.get(sem.yearId) : undefined;
+        const br = yr ? branchMap.get(yr.branchId) : undefined;
+        const semNum = sem ? extractSemNum(sem.name) : null;
+        const yearNum = semNum ? Math.ceil(semNum / 2) : null;
+        return {
+          id: s.id,
+          name: s.name,
+          semesterId: s.semesterId,
+          semesterName: sem?.name || "",
+          semNum,
+          yearNum,
+          branchShortName: br?.shortName || "",
+          branchName: br?.name || "",
+        };
       })
-      .from(qpImportQueue);
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    const subjectMetaMap = new Map(subjectsMeta.map((s) => [s.id, s]));
+
+    const enriched = rows
+      .map((item) => {
+        const zip = item.sourceSemesterQpId ? zipMap.get(item.sourceSemesterQpId) : undefined;
+        const subjMeta = item.suggestedSubjectId ? subjectMetaMap.get(item.suggestedSubjectId) : undefined;
+        const semNum = subjMeta?.semNum ?? extractSemNum(item.detectedSemester) ?? extractSemNum(zip?.semester);
+        const yearNum = subjMeta?.yearNum ?? (semNum ? Math.ceil(semNum / 2) : null);
+        const branchLabel = subjMeta?.branchShortName || zip?.department || "";
+        return {
+          ...item,
+          sourceDepartment: zip?.department || "",
+          sourceSemester: zip?.semester || item.detectedSemester || "",
+          sourceYearNum: yearNum,
+          sourceSemNum: semNum,
+          sourceBranchLabel: branchLabel,
+        };
+      })
+      .filter((item) => {
+        if (filterYear && item.sourceYearNum !== filterYear) return false;
+        if (filterSem && item.sourceSemNum !== filterSem) return false;
+        if (filterBranch) {
+          const hay = `${item.sourceBranchLabel} ${item.sourceDepartment}`.toUpperCase();
+          if (!hay.includes(filterBranch)) return false;
+        }
+        return true;
+      });
 
     res.json({
-      items: rows,
-      counts: countRows || { pending: 0, high: 0, medium: 0, low: 0, approved: 0, skipped: 0 },
+      items: enriched,
+      counts: countArr[0] || {
+        pending: 0,
+        high: 0,
+        medium: 0,
+        low: 0,
+        approved: 0,
+        skipped: 0,
+        missingDrive: 0,
+      },
+      subjectsMeta,
+      branches: allBranches.map((b) => ({ id: b.id, name: b.name, shortName: b.shortName })),
     });
   } catch (err: unknown) {
     const pgErr = (err as { cause?: { code?: string }; code?: string })?.cause || (err as { code?: string });
@@ -250,11 +323,98 @@ router.get("/admin/qp-import", requireAdmin, async (req, res) => {
       await ensureTables();
       res.json({
         items: [],
-        counts: { pending: 0, high: 0, medium: 0, low: 0, approved: 0, skipped: 0 },
+        counts: { pending: 0, high: 0, medium: 0, low: 0, approved: 0, skipped: 0, missingDrive: 0 },
+        subjectsMeta: [],
+        branches: [],
       });
       return;
     }
     if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// POST /api/admin/qp-import/retry-uploads (Fixes missing Google Drive URLs on queued items)
+router.post("/admin/qp-import/retry-uploads", requireAdmin, async (_req, res) => {
+  if (isScanningZip) {
+    res.status(409).json({
+      error: "scan_in_progress",
+      message: "A scan/upload job is already running. Please wait a moment.",
+    });
+    return;
+  }
+
+  isScanningZip = true;
+  try {
+    const missing = await db
+      .select()
+      .from(qpImportQueue)
+      .where(
+        and(
+          eq(qpImportQueue.status, "pending"),
+          or(isNull(qpImportQueue.googleDriveUrl), eq(qpImportQueue.googleDriveUrl, "")),
+        ),
+      );
+
+    if (missing.length === 0) {
+      res.json({ fixed: 0, failed: 0, errors: [] });
+      return;
+    }
+
+    const byZip = new Map<number, typeof missing>();
+    for (const item of missing) {
+      if (!item.sourceSemesterQpId) continue;
+      const list = byZip.get(item.sourceSemesterQpId) || [];
+      list.push(item);
+      byZip.set(item.sourceSemesterQpId, list);
+    }
+
+    let fixed = 0;
+    let failed = 0;
+    const errors: string[] = [];
+
+    for (const [zipId, items] of byZip.entries()) {
+      const [zip] = await db.select().from(semesterQps).where(eq(semesterQps.id, zipId));
+      if (!zip?.downloadUrl) continue;
+
+      const dl = await fetch(zip.downloadUrl, { signal: AbortSignal.timeout(45000) });
+      if (!dl.ok) {
+        errors.push(`ZIP #${zipId}: download HTTP ${dl.status}`);
+        failed += items.length;
+        continue;
+      }
+
+      const zipBuf = Buffer.from(await dl.arrayBuffer());
+      const extracted = extractPdfEntriesFromZip(zipBuf);
+      const pdfByHash = new Map(extracted.map((p) => [p.sha256, p]));
+
+      for (const item of items) {
+        const pdf = pdfByHash.get(item.sha256);
+        if (!pdf) {
+          failed += 1;
+          continue;
+        }
+        try {
+          const url = await uploadPdfToGoogleDrive(pdf.buffer, pdf.fileName);
+          await db
+            .update(qpImportQueue)
+            .set({ googleDriveUrl: url, updatedAt: new Date() })
+            .where(eq(qpImportQueue.id, item.id));
+          fixed += 1;
+        } catch (uploadErr) {
+          failed += 1;
+          if (errors.length < 5) {
+            errors.push(`${item.fileName}: ${(uploadErr as Error).message}`);
+          }
+        }
+      }
+    }
+
+    res.json({ fixed, failed, errors });
+  } catch (err) {
+    logger.error({ err }, "Failed retrying Drive uploads");
+    res.status(500).json({ error: "retry_failed", message: (err as Error).message });
+  } finally {
+    isScanningZip = false;
   }
 });
 
