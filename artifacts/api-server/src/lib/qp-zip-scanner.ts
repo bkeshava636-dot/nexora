@@ -260,12 +260,26 @@ export function normalizeText(text: string): string {
     .trim();
 }
 
+/**
+ * Strips NUL (\x00) bytes (common in UTF-16BE PDF text streams) and non-printable
+ * control characters so PostgreSQL UTF-8 inserts never fail.
+ */
+export function sanitizePgText(value: string | null | undefined): string {
+  return String(value ?? "")
+    .replace(/\u0000/g, "")
+    .replace(/[\x01-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function unescapePdfString(str: string): string {
-  return str
-    .replace(/\\([()\\])/g, "$1")
-    .replace(/\\n/g, " ")
-    .replace(/\\r/g, " ")
-    .replace(/\\t/g, " ");
+  return sanitizePgText(
+    str
+      .replace(/\\([()\\])/g, "$1")
+      .replace(/\\n/g, " ")
+      .replace(/\\r/g, " ")
+      .replace(/\\t/g, " "),
+  );
 }
 
 function collapseKerningSpaces(text: string): string {
@@ -335,11 +349,12 @@ export function extractPdfHeader(fileBuf: Buffer): {
 
   let title: string | null = null;
   const titleMatch = fullText.match(
-    /Examinations?\s*[,.-]?\s*(?:[A-Za-z]+\s*\/?\s*[A-Za-z]*\s*20\d{2})\s+([\s\S]{3,140}?)(?:\s+Duration\s*:|\s+Max\.?\s*Marks|\s+Time\s*:|\s+Note\s*:|\s+\(CBCS|\s+\(Autonomous)/i,
+    /Examinations?\s*[,.-]?\s*(?:[A-Za-z]+\s*\/?\s*[A-Za-z]*\s*20\d{2})\s+([\s\S]{3,140}?)(?:\s*Duration\s*:|\s*Max\.?\s*Marks|\s*Time\s*:|\s*Note\s*:|\s*\(CBCS|\s*\(Autonomous)/i,
   );
   if (titleMatch?.[1]) {
-    title = titleMatch[1]
+    title = sanitizePgText(titleMatch[1])
       .replace(/\([^)]*\)/g, " ")
+      .replace(/\s*Duration\s*:.*$/i, "")
       .replace(/\s+/g, " ")
       .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "")
       .trim();
@@ -357,9 +372,9 @@ export function extractPdfHeader(fileBuf: Buffer): {
   }
 
   return {
-    title: title && title.length >= 3 ? title : null,
-    semester,
-    examSession,
+    title: title && title.length >= 3 ? sanitizePgText(title) : null,
+    semester: semester ? sanitizePgText(semester) : null,
+    examSession: examSession ? sanitizePgText(examSession) : null,
   };
 }
 

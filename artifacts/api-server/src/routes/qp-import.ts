@@ -31,6 +31,7 @@ import {
   extractSemNum,
   isReadableTitle,
   matchSubjectByTitle,
+  sanitizePgText,
   uploadPdfToGoogleDrive,
 } from "../lib/qp-zip-scanner";
 
@@ -964,14 +965,18 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
         }
       }
 
-      const detectedCode = extractCourseCode(pdf.fileName);
-      const detectedTitle = header.title || pdf.fileName.replace(/\.pdf$/i, "");
-      const detectedSemester = header.semester || zip.semester || null;
+      const cleanFileName = sanitizePgText(pdf.fileName) || "question-paper.pdf";
+      const detectedCode = extractCourseCode(cleanFileName);
+      const detectedTitle =
+        sanitizePgText(header.title) || cleanFileName.replace(/\.pdf$/i, "");
+      const detectedSemester = sanitizePgText(header.semester || zip.semester) || null;
       const detectedExamSession =
-        header.examSession || extractExamSession(`${pdf.fileName} ${zip.title}`, zip.examYear);
+        sanitizePgText(
+          header.examSession || extractExamSession(`${cleanFileName} ${zip.title}`, zip.examYear),
+        ) || null;
 
       const match = matchSubjectByTitle(
-        header.title,
+        sanitizePgText(header.title) || null,
         detectedCode,
         detectedSemester,
         allSubjects,
@@ -982,37 +987,45 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
       let googleDriveUrl: string | null = null;
       if (uploadToDrive) {
         try {
-          googleDriveUrl = await uploadPdfToGoogleDrive(pdf.buffer, pdf.fileName);
+          googleDriveUrl = await uploadPdfToGoogleDrive(pdf.buffer, cleanFileName);
           uploadedToDrive += 1;
         } catch (uploadErr) {
-          uploadErrors.push(`${pdf.fileName}: ${(uploadErr as Error).message}`);
+          uploadErrors.push(`${cleanFileName}: ${(uploadErr as Error).message}`);
         }
       }
 
-      await db
-        .insert(qpImportQueue)
-        .values({
-          sourceSemesterQpId: zip.id,
-          fileName: pdf.fileName,
-          sha256: pdf.sha256,
-          detectedCode,
-          detectedTitle,
-          detectedSemester,
-          detectedExamSession,
-          suggestedSubjectId: match.suggestedSubjectId,
-          alternativeSuggestions: match.alternatives,
-          confidence: match.confidence.toFixed(3),
-          matchReason: match.matchReason,
-          googleDriveUrl,
-          status: "pending",
-        })
-        .onConflictDoNothing();
+      try {
+        await db
+          .insert(qpImportQueue)
+          .values({
+            sourceSemesterQpId: zip.id,
+            fileName: cleanFileName,
+            sha256: pdf.sha256,
+            detectedCode: detectedCode ? sanitizePgText(detectedCode) : null,
+            detectedTitle,
+            detectedSemester,
+            detectedExamSession,
+            suggestedSubjectId: match.suggestedSubjectId,
+            alternativeSuggestions: match.alternatives,
+            confidence: match.confidence.toFixed(3),
+            matchReason: sanitizePgText(match.matchReason) || "Unmatched",
+            googleDriveUrl: googleDriveUrl ? sanitizePgText(googleDriveUrl) : null,
+            status: "pending",
+          })
+          .onConflictDoNothing();
 
-      existingSet.add(pdf.sha256);
-      queuedNew += 1;
-      if (match.confidence >= 0.9) highConfidence += 1;
-      else if (match.confidence >= 0.65) needsCheck += 1;
-      else unmatched += 1;
+        existingSet.add(pdf.sha256);
+        queuedNew += 1;
+        if (match.confidence >= 0.9) highConfidence += 1;
+        else if (match.confidence >= 0.65) needsCheck += 1;
+        else unmatched += 1;
+      } catch (insertErr) {
+        const pgMsg =
+          (insertErr as { cause?: { message?: string }; message?: string })?.cause?.message ||
+          (insertErr as Error).message;
+        logger.error({ err: insertErr, fileName: cleanFileName, zipId: zip.id }, "Failed inserting PDF into qp_import_queue");
+        uploadErrors.push(`${cleanFileName}: DB insert failed (${pgMsg})`);
+      }
     }
 
     res.json({
