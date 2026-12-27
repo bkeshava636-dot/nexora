@@ -1,6 +1,7 @@
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import {
+  appSettings,
   branches,
   db,
   ensureTables,
@@ -47,6 +48,46 @@ function acquireScanLock(): boolean {
   isScanningZip = true;
   scanLockStartedAt = Date.now();
   return true;
+}
+
+const SCANNED_SOURCES_SETTING_KEY = "qp_import_scanned_source_ids";
+
+async function getScannedSourceIds(): Promise<Set<number>> {
+  try {
+    const [row] = await db
+      .select({ value: appSettings.value })
+      .from(appSettings)
+      .where(eq(appSettings.key, SCANNED_SOURCES_SETTING_KEY));
+    if (!row?.value) return new Set();
+    const parsed = JSON.parse(row.value);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.map(Number).filter((n) => Number.isInteger(n) && n > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+async function markSourceScanned(sourceId: number): Promise<void> {
+  if (!Number.isInteger(sourceId) || sourceId <= 0) return;
+  try {
+    const current = await getScannedSourceIds();
+    if (current.has(sourceId)) return;
+    current.add(sourceId);
+    const serialized = JSON.stringify([...current].sort((a, b) => a - b));
+    await db
+      .insert(appSettings)
+      .values({
+        key: SCANNED_SOURCES_SETTING_KEY,
+        value: serialized,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: appSettings.key,
+        set: { value: serialized, updatedAt: new Date() },
+      });
+  } catch (err) {
+    logger.warn({ err, sourceId }, "Failed to persist scanned source id");
+  }
 }
 
 function releaseScanLock(): void {
@@ -602,7 +643,7 @@ router.post("/admin/qp-import/:id/skip", requireAdmin, async (req, res) => {
 router.post("/admin/qp-import/check-bitm-sync", requireAdmin, async (_req, res) => {
   try {
     await ensureTables();
-    const [bitmItems, dbZips, queueCounts] = await Promise.all([
+    const [bitmItems, dbZips, queueCounts, scannedSourceIds] = await Promise.all([
       fetchAndParseCollegeQps(DEFAULT_COLLEGE_LIBRARY_URL),
       db.select().from(semesterQps).where(eq(semesterQps.resourceType, "zip")),
       db
@@ -612,6 +653,7 @@ router.post("/admin/qp-import/check-bitm-sync", requireAdmin, async (_req, res) 
         })
         .from(qpImportQueue)
         .groupBy(qpImportQueue.sourceSemesterQpId),
+      getScannedSourceIds(),
     ]);
 
     const normUrl = (u: string) => u.trim().toLowerCase().replace(/^http:\/\//, "https://").replace(/\/+$/, "");
@@ -644,14 +686,14 @@ router.post("/admin/qp-import/check-bitm-sync", requireAdmin, async (_req, res) 
         });
       } else {
         const qCount = countByZipId.get(dbRow.id) || 0;
-        if (qCount > 0) {
+        if (qCount > 0 || scannedSourceIds.has(dbRow.id)) {
           scannedOnBitm.push(dbRow.id);
         }
       }
     }
 
     for (const z of dbZips) {
-      if ((countByZipId.get(z.id) || 0) === 0) {
+      if ((countByZipId.get(z.id) || 0) === 0 && !scannedSourceIds.has(z.id)) {
         unscannedInDb.push({
           id: z.id,
           title: z.title || `${z.examYear} • ${z.semester} • ${z.department}`,
@@ -686,7 +728,7 @@ router.post("/admin/qp-import/check-bitm-sync", requireAdmin, async (_req, res) 
 router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
   try {
     await ensureTables();
-    const [sources, queueCounts] = await Promise.all([
+    const [sources, queueCounts, scannedSourceIds] = await Promise.all([
       db
         .select()
         .from(semesterQps)
@@ -699,6 +741,7 @@ router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
         })
         .from(qpImportQueue)
         .groupBy(qpImportQueue.sourceSemesterQpId),
+      getScannedSourceIds(),
     ]);
 
     const countMap = new Map<number, number>();
@@ -707,16 +750,20 @@ router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
     }
 
     res.json(
-      sources.map((z) => ({
-        id: z.id,
-        title: z.title || `${z.examYear} • ${z.semester} • ${z.department}`,
-        examYear: z.examYear,
-        semester: z.semester,
-        department: z.department,
-        downloadUrl: z.downloadUrl,
-        resourceType: z.resourceType === "pdf" ? "pdf" : "zip",
-        queuedCount: countMap.get(z.id) || 0,
-      })),
+      sources.map((z) => {
+        const queuedCount = countMap.get(z.id) || 0;
+        return {
+          id: z.id,
+          title: z.title || `${z.examYear} • ${z.semester} • ${z.department}`,
+          examYear: z.examYear,
+          semester: z.semester,
+          department: z.department,
+          downloadUrl: z.downloadUrl,
+          resourceType: z.resourceType === "pdf" ? "pdf" : "zip",
+          queuedCount,
+          isScanned: queuedCount > 0 || scannedSourceIds.has(z.id),
+        };
+      }),
     );
   } catch (err) {
     if (!handleDbError(err, res)) throw err;
@@ -911,6 +958,7 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
 
     // Gracefully skip non-QP HTML links or unsupported formats instead of throwing HTTP 500
     if (detectedType === "html" || (extractedPdfs.length === 0 && reason)) {
+      await markSourceScanned(zip.id);
       res.json({
         zipId: zip.id,
         title: zip.title || `${zip.examYear} • ${zip.semester} • ${zip.department}`,
@@ -1028,9 +1076,13 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
       }
     }
 
+    // Persist scanned status even when all PDFs were duplicates (queuedNew === 0)
+    await markSourceScanned(zip.id);
+
     res.json({
       zipId: zip.id,
       title: zip.title || `${zip.examYear} • ${zip.semester} • ${zip.department}`,
+      detectedType,
       pdfsFound: extractedPdfs.length,
       queuedNew,
       skippedDuplicate,

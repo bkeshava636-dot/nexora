@@ -101,6 +101,7 @@ interface ZipSourceRow {
   downloadUrl: string;
   resourceType?: "zip" | "pdf";
   queuedCount: number;
+  isScanned?: boolean;
 }
 
 interface ScanZipResult {
@@ -368,7 +369,7 @@ export function AdminQpImport() {
   };
 
   const unscannedZips = useMemo(
-    () => zipSources.filter((z) => z.queuedCount === 0),
+    () => zipSources.filter((z) => !(z.isScanned || z.queuedCount > 0)),
     [zipSources]
   );
 
