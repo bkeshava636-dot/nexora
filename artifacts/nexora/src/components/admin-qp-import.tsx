@@ -15,6 +15,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Pencil,
+  RefreshCw,
 } from "lucide-react";
 import { customFetch } from "@workspace/api-client-react";
 import { toast } from "@/hooks/use-toast";
@@ -121,6 +122,30 @@ interface RetryBatchResult {
   errors: string[];
 }
 
+interface BitmSyncCheckResult {
+  sourceUrl: string;
+  totalOnBitm: number;
+  presentInDb: number;
+  totalDbZips: number;
+  scannedDbZips: number;
+  scannedOnBitm: number;
+  missingFromDb: Array<{
+    title: string;
+    examYear: string;
+    semester: string;
+    department: string;
+    downloadUrl: string;
+  }>;
+  unscannedInDb: Array<{
+    id: number;
+    title: string;
+    examYear: string;
+    semester: string;
+    department: string;
+  }>;
+  checkedAt: string;
+}
+
 type TabKey = "high" | "medium" | "low" | "approved" | "skipped";
 
 export function AdminQpImport() {
@@ -152,7 +177,32 @@ export function AdminQpImport() {
     totalDuplicates: number;
     failedZips: number;
   } | null>(null);
+  const [bitmCheckResult, setBitmCheckResult] = useState<BitmSyncCheckResult | null>(null);
   const stopScanRef = useRef(false);
+
+  const checkBitmSyncMutation = useMutation({
+    mutationFn: () =>
+      customFetch<BitmSyncCheckResult>("/api/admin/qp-import/check-bitm-sync", {
+        method: "POST",
+      }),
+    onSuccess: (res) => {
+      setBitmCheckResult(res);
+      toast({
+        title:
+          res.missingFromDb.length === 0
+            ? "All BITM ZIPs Covered!"
+            : `${res.missingFromDb.length} BITM ZIP(s) Missing`,
+        description: `BITM website: ${res.totalOnBitm} ZIPs • In Nexora: ${res.presentInDb} • Already scanned: ${res.scannedDbZips}/${res.totalDbZips}`,
+      });
+    },
+    onError: (err: Error) => {
+      toast({
+        title: "BITM Sync Check Failed",
+        description: err.message,
+        variant: "destructive",
+      });
+    },
+  });
 
   const [retryState, setRetryState] = useState<{
     running: boolean;
@@ -281,7 +331,7 @@ export function AdminQpImport() {
   );
 
   const handleScanAll = async () => {
-    const queue = unscannedZips.length > 0 ? unscannedZips : zipSources;
+    const queue = unscannedZips;
     if (queue.length === 0) return;
 
     stopScanRef.current = false;
@@ -613,23 +663,27 @@ export function AdminQpImport() {
       )}
 
       {/* One-Click Server ZIP Scanner */}
-      <div className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4">
+      <div className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
           <div className="flex-1">
             <label className="mb-1.5 block text-xs font-bold text-[hsl(var(--foreground))]">
-              Select Official SEM ZIP to Extract &amp; Match
+              Unscanned Official SEM ZIPs ({unscannedZips.length})
             </label>
             <select
               value={selectedZipId}
               onChange={(e) => setSelectedZipId(e.target.value)}
-              className="input-style h-10 w-full text-xs"
+              disabled={unscannedZips.length === 0}
+              className="input-style h-10 w-full text-xs disabled:opacity-60"
               data-testid="select-qp-import-zip"
             >
-              <option value="">Choose a ZIP archive...</option>
-              {zipSources.map((z) => (
+              <option value="">
+                {unscannedZips.length === 0
+                  ? "All official ZIPs have already been scanned ✓"
+                  : "Choose an unscanned ZIP archive..."}
+              </option>
+              {unscannedZips.map((z) => (
                 <option key={z.id} value={String(z.id)}>
                   {z.title} ({z.examYear} · {z.semester} · {z.department})
-                  {z.queuedCount > 0 ? ` — ${z.queuedCount} queued` : ""}
                 </option>
               ))}
             </select>
@@ -647,7 +701,7 @@ export function AdminQpImport() {
 
           <button
             type="button"
-            disabled={!selectedZipId || scanZipMutation.isPending || Boolean(scanAllState?.running)}
+            disabled={!selectedZipId || unscannedZips.length === 0 || scanZipMutation.isPending || Boolean(scanAllState?.running)}
             onClick={() =>
               scanZipMutation.mutate({
                 semesterQpId: Number(selectedZipId),
@@ -670,20 +724,71 @@ export function AdminQpImport() {
             >
               Stop
             </button>
-          ) : (
+          ) : unscannedZips.length > 0 ? (
             <button
               type="button"
-              disabled={zipSources.length === 0 || scanZipMutation.isPending}
+              disabled={scanZipMutation.isPending}
               onClick={() => {
                 void handleScanAll();
               }}
               className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-[hsl(var(--primary))] px-4 text-xs font-bold text-[hsl(var(--primary-foreground))] shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
               <Sparkles size={14} />
-              Scan All ({unscannedZips.length > 0 ? unscannedZips.length : zipSources.length})
+              Scan All ({unscannedZips.length})
             </button>
+          ) : (
+            <span className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500/15 px-3.5 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 size={14} />
+              All Scanned
+            </span>
           )}
+
+          <button
+            type="button"
+            disabled={checkBitmSyncMutation.isPending}
+            onClick={() => checkBitmSyncMutation.mutate()}
+            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-4 text-xs font-bold hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
+            data-testid="button-check-bitm-sync"
+          >
+            <RefreshCw size={14} className={checkBitmSyncMutation.isPending ? "animate-spin" : ""} />
+            {checkBitmSyncMutation.isPending ? "Checking..." : "Check BITM Sync"}
+          </button>
         </div>
+
+        {bitmCheckResult && (
+          <div className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] p-3.5 text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-bold text-[hsl(var(--foreground))]">
+                BITM Library Coverage:{" "}
+                <span className={bitmCheckResult.missingFromDb.length === 0 ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>
+                  {bitmCheckResult.presentInDb} / {bitmCheckResult.totalOnBitm} ZIPs in Nexora
+                </span>
+              </p>
+              <span className="text-[11px] text-[hsl(var(--muted-foreground))]">
+                Scanned: <strong>{bitmCheckResult.scannedDbZips}</strong> / {bitmCheckResult.totalDbZips} DB ZIPs
+              </span>
+            </div>
+
+            {bitmCheckResult.missingFromDb.length === 0 ? (
+              <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                ✓ All official B.E. ZIP files currently on bitm.edu.in/library are present in Nexora.
+              </p>
+            ) : (
+              <div className="space-y-1">
+                <p className="text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                  {bitmCheckResult.missingFromDb.length} ZIP(s) found on BITM website but missing in Nexora:
+                </p>
+                <ul className="max-h-32 space-y-0.5 overflow-y-auto pl-4 text-[11px] text-[hsl(var(--muted-foreground))] list-disc">
+                  {bitmCheckResult.missingFromDb.map((m, idx) => (
+                    <li key={`${m.downloadUrl}-${idx}`}>
+                      <span className="font-semibold text-[hsl(var(--foreground))]">{m.title}</span> ({m.examYear} · {m.semester} · {m.department})
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Year / Semester / Branch Filters */}

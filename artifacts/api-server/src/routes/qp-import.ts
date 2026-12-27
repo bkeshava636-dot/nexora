@@ -17,6 +17,10 @@ import { requireAdmin } from "../middlewares/auth";
 import { handleDbError } from "../lib/db-errors";
 import { logger } from "../lib/logger";
 import {
+  DEFAULT_COLLEGE_LIBRARY_URL,
+  fetchAndParseCollegeQps,
+} from "../lib/college-qp-sync";
+import {
   MAX_ZIP_BYTES,
   extractCourseCode,
   extractExamSession,
@@ -564,6 +568,90 @@ router.post("/admin/qp-import/:id/skip", requireAdmin, async (req, res) => {
     res.json(updated);
   } catch (err) {
     if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// POST /api/admin/qp-import/check-bitm-sync (Read-only coverage check against live BITM library page)
+router.post("/admin/qp-import/check-bitm-sync", requireAdmin, async (_req, res) => {
+  try {
+    await ensureTables();
+    const [bitmItems, dbZips, queueCounts] = await Promise.all([
+      fetchAndParseCollegeQps(DEFAULT_COLLEGE_LIBRARY_URL),
+      db.select().from(semesterQps).where(eq(semesterQps.resourceType, "zip")),
+      db
+        .select({
+          sourceSemesterQpId: qpImportQueue.sourceSemesterQpId,
+          count: sql<number>`count(*)::int`,
+        })
+        .from(qpImportQueue)
+        .groupBy(qpImportQueue.sourceSemesterQpId),
+    ]);
+
+    const normUrl = (u: string) => u.trim().toLowerCase().replace(/^http:\/\//, "https://").replace(/\/+$/, "");
+
+    const bitmZips = bitmItems.filter((item) => item.resourceType === "zip" && item.downloadUrl);
+    const dbByUrl = new Map(dbZips.map((z) => [normUrl(z.downloadUrl), z]));
+    const countByZipId = new Map<number, number>();
+    for (const row of queueCounts) {
+      if (row.sourceSemesterQpId) countByZipId.set(row.sourceSemesterQpId, Number(row.count || 0));
+    }
+
+    const missingFromDb: Array<{ title: string; examYear: string; semester: string; department: string; downloadUrl: string }> = [];
+    const scannedOnBitm: number[] = [];
+    const unscannedInDb: Array<{ id: number; title: string; examYear: string; semester: string; department: string }> = [];
+
+    const seenBitmUrls = new Set<string>();
+    for (const item of bitmZips) {
+      const key = normUrl(item.downloadUrl);
+      if (seenBitmUrls.has(key)) continue;
+      seenBitmUrls.add(key);
+
+      const dbRow = dbByUrl.get(key);
+      if (!dbRow) {
+        missingFromDb.push({
+          title: item.title,
+          examYear: item.examYear,
+          semester: item.semester,
+          department: item.department,
+          downloadUrl: item.downloadUrl,
+        });
+      } else {
+        const qCount = countByZipId.get(dbRow.id) || 0;
+        if (qCount > 0) {
+          scannedOnBitm.push(dbRow.id);
+        }
+      }
+    }
+
+    for (const z of dbZips) {
+      if ((countByZipId.get(z.id) || 0) === 0) {
+        unscannedInDb.push({
+          id: z.id,
+          title: z.title || `${z.examYear} • ${z.semester} • ${z.department}`,
+          examYear: z.examYear,
+          semester: z.semester,
+          department: z.department,
+        });
+      }
+    }
+
+    res.json({
+      sourceUrl: DEFAULT_COLLEGE_LIBRARY_URL,
+      totalOnBitm: seenBitmUrls.size,
+      presentInDb: seenBitmUrls.size - missingFromDb.length,
+      totalDbZips: dbZips.length,
+      scannedDbZips: dbZips.length - unscannedInDb.length,
+      scannedOnBitm: scannedOnBitm.length,
+      missingFromDb,
+      unscannedInDb,
+      checkedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    logger.error({ err }, "Failed checking BITM library sync");
+    res.status(502).json({
+      error: "bitm_check_failed",
+      message: (err as Error).message || "Could not reach BITM library page right now.",
+    });
   }
 });
 
