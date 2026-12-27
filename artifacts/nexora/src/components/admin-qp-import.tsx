@@ -176,6 +176,7 @@ export function AdminQpImport() {
     totalQueued: number;
     totalDuplicates: number;
     failedZips: number;
+    lastError: string;
   } | null>(null);
   const [bitmCheckResult, setBitmCheckResult] = useState<BitmSyncCheckResult | null>(null);
   const stopScanRef = useRef(false);
@@ -338,6 +339,7 @@ export function AdminQpImport() {
     let totalQueued = 0;
     let totalDuplicates = 0;
     let failedZips = 0;
+    let lastError = "";
 
     setScanAllState({
       running: true,
@@ -347,6 +349,7 @@ export function AdminQpImport() {
       totalQueued: 0,
       totalDuplicates: 0,
       failedZips: 0,
+      lastError: "",
     });
 
     for (let i = 0; i < queue.length; i += 1) {
@@ -360,20 +363,27 @@ export function AdminQpImport() {
         totalQueued,
         totalDuplicates,
         failedZips,
+        lastError,
       });
 
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 75000);
       try {
         const res = await customFetch<ScanZipResult>("/api/admin/qp-import/scan-zip", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ semesterQpId: z.id, uploadToDrive }),
+          signal: controller.signal,
         });
         totalQueued += res.queuedNew;
         totalDuplicates += res.skippedDuplicate;
         queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
         queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
-      } catch {
+      } catch (err) {
         failedZips += 1;
+        lastError = `${z.title}: ${err instanceof Error && err.name === "AbortError" ? "timed out after 75s" : (err as Error).message || "failed"}`;
+      } finally {
+        window.clearTimeout(timeoutId);
       }
     }
 
@@ -386,6 +396,7 @@ export function AdminQpImport() {
       totalQueued,
       totalDuplicates,
       failedZips,
+      lastError,
     });
   };
 
@@ -754,6 +765,43 @@ export function AdminQpImport() {
             {checkBitmSyncMutation.isPending ? "Checking..." : "Check BITM Sync"}
           </button>
         </div>
+
+        {scanAllState && (
+          <div className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] p-3 text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+              <span>
+                {scanAllState.running ? (
+                  <>
+                    <Loader2 size={12} className="mr-1.5 inline animate-spin" />
+                    Scanning {scanAllState.current}/{scanAllState.total}: {scanAllState.currentTitle}
+                  </>
+                ) : (
+                  <>
+                    {scanAllState.currentTitle}: {scanAllState.totalQueued} new PDF(s) queued
+                    {scanAllState.totalDuplicates > 0 ? `, ${scanAllState.totalDuplicates} duplicates skipped` : ""}
+                    {scanAllState.failedZips > 0 ? `, ${scanAllState.failedZips} ZIP(s) failed` : ""}
+                  </>
+                )}
+              </span>
+              <span className="text-[hsl(var(--muted-foreground))]">
+                {Math.round((scanAllState.current / Math.max(1, scanAllState.total)) * 100)}%
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
+              <div
+                className="h-full rounded-full bg-[hsl(var(--primary))] transition-all duration-300"
+                style={{
+                  width: `${Math.round((scanAllState.current / Math.max(1, scanAllState.total)) * 100)}%`,
+                }}
+              />
+            </div>
+            {scanAllState.lastError && (
+              <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                Last error: {scanAllState.lastError}
+              </p>
+            )}
+          </div>
+        )}
 
         {bitmCheckResult && (
           <div className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] p-3.5 text-xs space-y-2">

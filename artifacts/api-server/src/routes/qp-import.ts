@@ -35,6 +35,22 @@ import {
 
 const router: IRouter = Router();
 let isScanningZip = false;
+let scanLockStartedAt = 0;
+const SCAN_LOCK_STALE_MS = 2 * 60 * 1000; // Auto-release stale lock after 2 minutes
+
+function acquireScanLock(): boolean {
+  if (isScanningZip && Date.now() - scanLockStartedAt < SCAN_LOCK_STALE_MS) {
+    return false;
+  }
+  isScanningZip = true;
+  scanLockStartedAt = Date.now();
+  return true;
+}
+
+function releaseScanLock(): void {
+  isScanningZip = false;
+  scanLockStartedAt = 0;
+}
 
 function normalizeSubjectName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
@@ -343,7 +359,7 @@ router.get("/admin/qp-import", requireAdmin, async (req, res) => {
 
 // POST /api/admin/qp-import/retry-uploads (Batched Drive upload recovery — never times out)
 router.post("/admin/qp-import/retry-uploads", requireAdmin, async (req, res) => {
-  if (isScanningZip) {
+  if (!acquireScanLock()) {
     res.status(409).json({
       error: "scan_in_progress",
       message: "A scan/upload job is already running. Please wait a moment.",
@@ -357,7 +373,6 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (req, res) => 
     ? req.body.ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
     : [];
 
-  isScanningZip = true;
   try {
     const conditions = [
       eq(qpImportQueue.status, "pending"),
@@ -448,7 +463,7 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (req, res) => 
     logger.error({ err }, "Failed retrying Drive uploads");
     res.status(500).json({ error: "retry_failed", message: (err as Error).message });
   } finally {
-    isScanningZip = false;
+    releaseScanLock();
   }
 });
 
@@ -697,7 +712,7 @@ router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
 
 // POST /api/admin/qp-import/scan-zip (One-click server-side extraction of 1 ZIP)
 router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
-  if (isScanningZip) {
+  if (!acquireScanLock()) {
     res.status(409).json({
       error: "scan_in_progress",
       message: "Another ZIP scan is currently running. Please wait a moment and try again.",
@@ -709,11 +724,11 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
   const uploadToDrive = req.body?.uploadToDrive !== false;
 
   if (!Number.isInteger(semesterQpId) || semesterQpId <= 0) {
+    releaseScanLock();
     res.status(400).json({ error: "invalid_request", message: "Valid semesterQpId is required." });
     return;
   }
 
-  isScanningZip = true;
   try {
     await ensureTables();
     const [zip] = await db.select().from(semesterQps).where(eq(semesterQps.id, semesterQpId));
@@ -848,7 +863,7 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
       message: (err as Error).message || "Failed to scan ZIP file.",
     });
   } finally {
-    isScanningZip = false;
+    releaseScanLock();
   }
 });
 
