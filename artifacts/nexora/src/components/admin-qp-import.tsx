@@ -134,11 +134,13 @@ export function AdminQpImport() {
   const [selectedZipId, setSelectedZipId] = useState<string>("");
   const [uploadToDrive, setUploadToDrive] = useState<boolean>(true);
   const [subjectOverrides, setSubjectOverrides] = useState<Record<number, number>>({});
+  const [linkedOverrides, setLinkedOverrides] = useState<Record<number, number[]>>({});
   const [urlOverrides, setUrlOverrides] = useState<Record<number, string>>({});
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
   // Single shared Subject Picker Modal (prevents rendering 365 <option> nodes per row!)
   const [pickerItem, setPickerItem] = useState<QpImportItem | null>(null);
+  const [pickerMode, setPickerMode] = useState<"primary" | "link">("primary");
   const [pickerSearch, setPickerSearch] = useState<string>("");
 
   const [scanAllState, setScanAllState] = useState<{
@@ -377,11 +379,21 @@ export function AdminQpImport() {
   }, [subjectsMeta, pickerSearch, yearFilter, semesterFilter, branchFilter]);
 
   const approveMutation = useMutation({
-    mutationFn: ({ id, subjectId, googleDriveUrl }: { id: number; subjectId?: number; googleDriveUrl?: string }) =>
+    mutationFn: ({
+      id,
+      subjectId,
+      googleDriveUrl,
+      linkedSubjectIds,
+    }: {
+      id: number;
+      subjectId?: number;
+      googleDriveUrl?: string;
+      linkedSubjectIds?: number[];
+    }) =>
       customFetch<{ commonBranchesLinked: number }>(`/api/admin/qp-import/${id}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ subjectId, googleDriveUrl }),
+        body: JSON.stringify({ subjectId, googleDriveUrl, linkedSubjectIds }),
       }),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
@@ -390,7 +402,7 @@ export function AdminQpImport() {
         title: "PYQ Published",
         description:
           res.commonBranchesLinked > 0
-            ? `Published cleanly and auto-linked to ${res.commonBranchesLinked} common branch(es).`
+            ? `Published cleanly and linked to ${res.commonBranchesLinked} extra branch(es).`
             : "Published cleanly to the selected subject.",
       });
     },
@@ -400,7 +412,14 @@ export function AdminQpImport() {
   });
 
   const bulkApproveMutation = useMutation({
-    mutationFn: (entries: Array<{ id: number; subjectId?: number; googleDriveUrl?: string }>) =>
+    mutationFn: (
+      entries: Array<{
+        id: number;
+        subjectId?: number;
+        googleDriveUrl?: string;
+        linkedSubjectIds?: number[];
+      }>
+    ) =>
       customFetch<{ approvedCount: number; failed: Array<{ id: number; message: string }> }>(
         "/api/admin/qp-import/bulk-approve",
         {
@@ -456,13 +475,44 @@ export function AdminQpImport() {
   const isPendingTab = activeTab === "high" || activeTab === "medium" || activeTab === "low";
   const activeTabLabel = tabs.find((t) => t.key === activeTab)?.label ?? "Selected";
 
+  const getAutoCommonIds = (primaryId: number | null): number[] => {
+    if (!primaryId) return [];
+    const primary = subjectMetaById.get(primaryId);
+    if (!primary) return [];
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+    const targetName = norm(primary.name);
+    const seenBranches = new Set<string>();
+    if (primary.branchShortName) seenBranches.add(primary.branchShortName);
+    const out: number[] = [];
+    for (const s of subjectsMeta) {
+      if (s.id === primaryId) continue;
+      if (s.semNum !== primary.semNum) continue;
+      if (norm(s.name) !== targetName) continue;
+      if (s.branchShortName && seenBranches.has(s.branchShortName)) continue;
+      if (s.branchShortName) seenBranches.add(s.branchShortName);
+      out.push(s.id);
+    }
+    return out;
+  };
+
+  const getEffectiveLinkedIds = (itemId: number, primaryId: number | null): number[] => {
+    if (Object.prototype.hasOwnProperty.call(linkedOverrides, itemId)) {
+      return linkedOverrides[itemId].filter((id) => id !== primaryId);
+    }
+    return getAutoCommonIds(primaryId);
+  };
+
   const bulkEligibleEntries = isPendingTab
     ? allItems
-        .map((item) => ({
-          id: item.id,
-          subjectId: subjectOverrides[item.id] ?? item.suggestedSubjectId ?? undefined,
-          googleDriveUrl: (urlOverrides[item.id] ?? item.googleDriveUrl ?? "").trim() || undefined,
-        }))
+        .map((item) => {
+          const primaryId = subjectOverrides[item.id] ?? item.suggestedSubjectId ?? null;
+          return {
+            id: item.id,
+            subjectId: primaryId ?? undefined,
+            googleDriveUrl: (urlOverrides[item.id] ?? item.googleDriveUrl ?? "").trim() || undefined,
+            linkedSubjectIds: primaryId ? getEffectiveLinkedIds(item.id, primaryId) : undefined,
+          };
+        })
         .filter((entry) => Boolean(entry.subjectId && entry.googleDriveUrl))
     : [];
 
@@ -911,6 +961,7 @@ export function AdminQpImport() {
                           type="button"
                           onClick={() => {
                             setPickerSearch("");
+                            setPickerMode("primary");
                             setPickerItem(item);
                           }}
                           className="focus-ring flex h-9 w-full items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-left text-xs hover:bg-[hsl(var(--muted)/.4)] cursor-pointer"
@@ -952,6 +1003,9 @@ export function AdminQpImport() {
                               id: item.id,
                               subjectId: selectedSubjectId ?? undefined,
                               googleDriveUrl: driveUrlValue,
+                              linkedSubjectIds: selectedSubjectId
+                                ? getEffectiveLinkedIds(item.id, selectedSubjectId)
+                                : undefined,
                             })
                           }
                           className="focus-ring inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
@@ -969,6 +1023,69 @@ export function AdminQpImport() {
                         </button>
                       </div>
                     </div>
+                    {selectedSubjectId && (() => {
+                      const autoIds = getAutoCommonIds(selectedSubjectId);
+                      const effectiveIds = getEffectiveLinkedIds(item.id, selectedSubjectId);
+                      const allChipIds = [...new Set([...autoIds, ...effectiveIds])];
+
+                      const toggleLinked = (targetSid: number) => {
+                        setLinkedOverrides((prev) => {
+                          const current = Object.prototype.hasOwnProperty.call(prev, item.id)
+                            ? prev[item.id]
+                            : autoIds;
+                          const next = current.includes(targetSid)
+                            ? current.filter((x) => x !== targetSid)
+                            : [...current, targetSid];
+                          return { ...prev, [item.id]: next };
+                        });
+                      };
+
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+                          <span className="font-semibold text-[hsl(var(--muted-foreground))]">
+                            Linked Branches:
+                          </span>
+                          {selectedMeta?.branchShortName && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[hsl(var(--primary)/.15)] px-2.5 py-0.5 font-bold text-[hsl(var(--primary))]">
+                              {selectedMeta.branchShortName}
+                              <span className="opacity-70">(primary)</span>
+                            </span>
+                          )}
+                          {allChipIds.map((sid) => {
+                            const meta = subjectMetaById.get(sid);
+                            const isLinked = effectiveIds.includes(sid);
+                            return (
+                              <button
+                                key={sid}
+                                type="button"
+                                onClick={() => toggleLinked(sid)}
+                                title={isLinked ? "Click to unlink this branch" : "Click to re-link this branch"}
+                                className={`focus-ring inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-bold transition-colors cursor-pointer ${
+                                  isLinked
+                                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                                    : "border-[hsl(var(--border))] bg-[hsl(var(--muted)/.3)] text-[hsl(var(--muted-foreground))] line-through hover:text-[hsl(var(--foreground))]"
+                                }`}
+                              >
+                                {meta?.branchShortName || `#${sid}`}
+                                {meta?.semNum ? ` · S${meta.semNum}` : ""}
+                                <span className="ml-0.5">{isLinked ? "×" : "+"}</span>
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPickerSearch("");
+                              setPickerMode("link");
+                              setPickerItem(item);
+                            }}
+                            className="focus-ring inline-flex items-center gap-1 rounded-full border border-dashed border-[hsl(var(--border))] px-2.5 py-0.5 font-bold text-[hsl(var(--muted-foreground))] hover:border-[hsl(var(--primary))] hover:text-[hsl(var(--primary))] cursor-pointer"
+                          >
+                            + Link Branch
+                          </button>
+                        </div>
+                      );
+                    })()}
                     {missingReason && (
                       <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
                         {missingReason} to enable Approve.
@@ -1016,9 +1133,20 @@ export function AdminQpImport() {
       <Dialog open={Boolean(pickerItem)} onOpenChange={(open) => !open && setPickerItem(null)}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle className="text-base">Choose Target Subject</DialogTitle>
+            <DialogTitle className="text-base">
+              {pickerMode === "link" ? "Link Additional Branch Subject" : "Choose Target Subject"}
+            </DialogTitle>
             <DialogDescription className="text-xs">
-              Assign <strong>{pickerItem?.detectedTitle || pickerItem?.fileName}</strong> to its exact subject.
+              {pickerMode === "link" ? (
+                <>
+                  Link another branch&apos;s subject to{" "}
+                  <strong>{pickerItem?.detectedTitle || pickerItem?.fileName}</strong>.
+                </>
+              ) : (
+                <>
+                  Assign <strong>{pickerItem?.detectedTitle || pickerItem?.fileName}</strong> to its exact subject.
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
           <div className="relative">
@@ -1042,7 +1170,26 @@ export function AdminQpImport() {
                   type="button"
                   onClick={() => {
                     if (pickerItem) {
-                      setSubjectOverrides((prev) => ({ ...prev, [pickerItem.id]: s.id }));
+                      if (pickerMode === "link") {
+                        const primaryId = subjectOverrides[pickerItem.id] ?? pickerItem.suggestedSubjectId ?? null;
+                        if (s.id !== primaryId) {
+                          setLinkedOverrides((prev) => {
+                            const current = Object.prototype.hasOwnProperty.call(prev, pickerItem.id)
+                              ? prev[pickerItem.id]
+                              : getAutoCommonIds(primaryId);
+                            if (current.includes(s.id)) return prev;
+                            return { ...prev, [pickerItem.id]: [...current, s.id] };
+                          });
+                        }
+                      } else {
+                        setSubjectOverrides((prev) => ({ ...prev, [pickerItem.id]: s.id }));
+                        // Reset branch links to auto-match the newly selected primary subject
+                        setLinkedOverrides((prev) => {
+                          const next = { ...prev };
+                          delete next[pickerItem.id];
+                          return next;
+                        });
+                      }
                     }
                     setPickerItem(null);
                   }}

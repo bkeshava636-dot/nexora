@@ -111,6 +111,7 @@ async function approveQueueItem(
   overrideSubjectId?: number,
   overrideDriveUrl?: string,
   overrideTitle?: string,
+  overrideLinkedSubjectIds?: number[],
 ) {
   const [item] = await db.select().from(qpImportQueue).where(eq(qpImportQueue.id, itemId));
   if (!item) {
@@ -138,8 +139,11 @@ async function approveQueueItem(
     return { error: "invalid_subject" as const, message: "Selected subject does not exist." };
   }
 
-  const commonSubjectIds = await findCommonBranchSubjectIds(subjectId);
-  const allLinkedSubjectIds = [subjectId, ...commonSubjectIds];
+  const additionalIds = Array.isArray(overrideLinkedSubjectIds)
+    ? overrideLinkedSubjectIds.filter((n) => Number.isInteger(n) && n > 0 && n !== subjectId)
+    : await findCommonBranchSubjectIds(subjectId);
+  const allLinkedSubjectIds = [...new Set([subjectId, ...additionalIds])];
+  const commonSubjectIds = allLinkedSubjectIds.filter((id) => id !== subjectId);
   const title = (overrideTitle?.trim() || buildCleanPyqTitle(subject.name, item.detectedExamSession)).slice(0, 200);
 
   const created = await db.transaction(async (tx) => {
@@ -458,6 +462,9 @@ router.post("/admin/qp-import/:id/approve", requireAdmin, async (req, res) => {
       req.body?.subjectId ? Number(req.body.subjectId) : undefined,
       typeof req.body?.googleDriveUrl === "string" ? req.body.googleDriveUrl : undefined,
       typeof req.body?.title === "string" ? req.body.title : undefined,
+      Array.isArray(req.body?.linkedSubjectIds)
+        ? req.body.linkedSubjectIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+        : undefined,
     );
 
     if ("error" in result) {
@@ -473,19 +480,27 @@ router.post("/admin/qp-import/:id/approve", requireAdmin, async (req, res) => {
   }
 });
 
-// POST /api/admin/qp-import/bulk-approve (Supports optional per-item subjectId & googleDriveUrl overrides)
+// POST /api/admin/qp-import/bulk-approve (Supports optional per-item subjectId, googleDriveUrl & linkedSubjectIds overrides)
 router.post("/admin/qp-import/bulk-approve", requireAdmin, async (req, res) => {
-  type BulkEntry = { id: number; subjectId?: number; googleDriveUrl?: string };
+  type BulkEntry = { id: number; subjectId?: number; googleDriveUrl?: string; linkedSubjectIds?: number[] };
   let entries: BulkEntry[] = [];
 
   if (Array.isArray(req.body?.items)) {
     entries = req.body.items
       .map((entry: unknown) => {
-        const e = entry as { id?: unknown; subjectId?: unknown; googleDriveUrl?: unknown };
+        const e = entry as {
+          id?: unknown;
+          subjectId?: unknown;
+          googleDriveUrl?: unknown;
+          linkedSubjectIds?: unknown;
+        };
         return {
           id: Number(e?.id),
           subjectId: e?.subjectId ? Number(e.subjectId) : undefined,
           googleDriveUrl: typeof e?.googleDriveUrl === "string" ? e.googleDriveUrl : undefined,
+          linkedSubjectIds: Array.isArray(e?.linkedSubjectIds)
+            ? e.linkedSubjectIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+            : undefined,
         };
       })
       .filter((e: BulkEntry) => Number.isInteger(e.id) && e.id > 0);
@@ -506,7 +521,13 @@ router.post("/admin/qp-import/bulk-approve", requireAdmin, async (req, res) => {
 
   for (const entry of entries.slice(0, 100)) {
     try {
-      const result = await approveQueueItem(entry.id, entry.subjectId, entry.googleDriveUrl);
+      const result = await approveQueueItem(
+        entry.id,
+        entry.subjectId,
+        entry.googleDriveUrl,
+        undefined,
+        entry.linkedSubjectIds,
+      );
       if ("error" in result) {
         failed.push({ id: entry.id, message: result.message });
       } else {
