@@ -35,6 +35,147 @@ export interface ExtractedZipPdf {
   sha256: string;
 }
 
+export type DetectedSourceType = "zip" | "pdf" | "html" | "unknown";
+
+/**
+ * Inspects file magic bytes (with Content-Type fallback) to reliably distinguish
+ * real ZIP archives, direct PDF files, and HTML error/webpage responses.
+ */
+export function detectDownloadedFileType(
+  buf: Buffer,
+  contentType?: string | null,
+): DetectedSourceType {
+  if (buf.length >= 4) {
+    // ZIP magic bytes: PK\x03\x04, PK\x05\x06 (empty zip), PK\x07\x08 (spanned)
+    const sig = buf.readUInt32LE(0);
+    if (sig === 0x04034b50 || sig === 0x06054b50 || sig === 0x08074b50) {
+      return "zip";
+    }
+    // PDF magic bytes: %PDF
+    if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) {
+      return "pdf";
+    }
+  }
+
+  const ct = String(contentType || "").toLowerCase();
+  const headText = buf.subarray(0, Math.min(buf.length, 256)).toString("latin1").trimStart().toLowerCase();
+
+  if (ct.includes("application/pdf")) return "pdf";
+  if (ct.includes("application/zip") || ct.includes("x-zip-compressed")) return "zip";
+  if (
+    ct.includes("text/html") ||
+    headText.startsWith("<!doctype html") ||
+    headText.startsWith("<html") ||
+    headText.startsWith("<!--") ||
+    headText.startsWith("<head")
+  ) {
+    return "html";
+  }
+
+  return "unknown";
+}
+
+export function derivePdfFileName(
+  downloadUrl: string,
+  contentDisposition?: string | null,
+  fallbackTitle?: string,
+): string {
+  if (contentDisposition) {
+    const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;\r\n]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        const decoded = path.basename(decodeURIComponent(utf8Match[1].trim()));
+        if (decoded) return decoded.toLowerCase().endsWith(".pdf") ? decoded : `${decoded}.pdf`;
+      } catch {
+        // Fallback to standard filename parsing
+      }
+    }
+    const plainMatch = contentDisposition.match(/filename="?([^";\r\n]+)"?/i);
+    if (plainMatch?.[1]) {
+      const cleaned = path.basename(plainMatch[1].trim());
+      if (cleaned) return cleaned.toLowerCase().endsWith(".pdf") ? cleaned : `${cleaned}.pdf`;
+    }
+  }
+
+  try {
+    const u = new URL(downloadUrl);
+    const base = path.basename(decodeURIComponent(u.pathname));
+    if (base && base !== "/" && base !== ".") {
+      return base.toLowerCase().endsWith(".pdf") ? base : `${base}.pdf`;
+    }
+  } catch {
+    // Fallback below
+  }
+
+  const safeFallback = (fallbackTitle || "question-paper")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 80);
+  return `${safeFallback || "question-paper"}.pdf`;
+}
+
+/**
+ * Extracts PDF entries from a downloaded buffer, handling both real ZIP archives
+ * and mislabeled direct PDF files seamlessly.
+ */
+export function extractPdfEntriesFromBuffer(
+  buf: Buffer,
+  options: {
+    downloadUrl: string;
+    contentType?: string | null;
+    contentDisposition?: string | null;
+    fallbackTitle?: string;
+  },
+): { detectedType: DetectedSourceType; entries: ExtractedZipPdf[]; reason?: string } {
+  const detectedType = detectDownloadedFileType(buf, options.contentType);
+
+  if (detectedType === "pdf") {
+    if (buf.length < 64) {
+      return { detectedType, entries: [], reason: "Downloaded PDF is unexpectedly small/empty." };
+    }
+    if (buf.length > MAX_PDF_BYTES) {
+      return { detectedType, entries: [], reason: "Downloaded PDF exceeds the 25 MB limit." };
+    }
+    const fileName = derivePdfFileName(
+      options.downloadUrl,
+      options.contentDisposition,
+      options.fallbackTitle,
+    );
+    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+    return {
+      detectedType,
+      entries: [{ fileName, buffer: buf, sha256 }],
+    };
+  }
+
+  if (detectedType === "zip") {
+    try {
+      const entries = extractPdfEntriesFromZip(buf);
+      return { detectedType, entries };
+    } catch (err) {
+      return {
+        detectedType: "unknown",
+        entries: [],
+        reason: (err as Error).message || "Corrupted or invalid ZIP archive.",
+      };
+    }
+  }
+
+  if (detectedType === "html") {
+    return {
+      detectedType,
+      entries: [],
+      reason: "Source URL returned an HTML webpage instead of a ZIP or PDF archive.",
+    };
+  }
+
+  return {
+    detectedType,
+    entries: [],
+    reason: `Unsupported file format (Content-Type: ${options.contentType || "unknown"}).`,
+  };
+}
+
 /**
  * Pure-Node ZIP extractor for .pdf files (zero external OS binary dependencies).
  * Supports STORE (method 0) and DEFLATE (method 8) using the Central Directory.

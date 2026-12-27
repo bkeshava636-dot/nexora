@@ -89,6 +89,15 @@ export function cleanDepartmentFromAnchor(text: string, href: string): string {
 export function isBePaper(rowTitle: string, department: string, downloadUrl: string): boolean {
   const combined = `${rowTitle} ${department} ${downloadUrl}`.toLowerCase();
 
+  // Strictly reject known non-QP webpage links
+  if (
+    combined.includes("/academics/faculty-list") ||
+    combined.includes("vtu.ac.in/model-question-paper") ||
+    /\bfaculty[\s-]+list\b/i.test(combined)
+  ) {
+    return false;
+  }
+
   // Strictly reject "Click to view" links/titles/departments
   if (
     /click\s+to\s+view/i.test(rowTitle) ||
@@ -192,7 +201,14 @@ export function parseCollegeHtml(html: string, baseUrl: string = "https://www.bi
             href = `${baseUrl}${href}`;
           }
           if (!href.startsWith("http")) continue;
-          if (!href.toLowerCase().endsWith(".zip") && !href.toLowerCase().endsWith(".pdf")) continue;
+          const cleanPath = (() => {
+            try {
+              return new URL(href).pathname.toLowerCase();
+            } catch {
+              return href.toLowerCase().split("?")[0].split("#")[0];
+            }
+          })();
+          if (!cleanPath.endsWith(".zip") && !cleanPath.endsWith(".pdf")) continue;
 
           // Deduplicate intra-page repeat links
           const normHref = href.toLowerCase().trim();
@@ -207,7 +223,8 @@ export function parseCollegeHtml(html: string, baseUrl: string = "https://www.bi
             continue;
           }
 
-          const ext: "zip" | "pdf" = href.toLowerCase().endsWith(".pdf") ? "pdf" : "zip";
+          // Check actual filename extension (never trust folder names like /zip/)
+          const ext: "zip" | "pdf" = cleanPath.endsWith(".pdf") ? "pdf" : "zip";
           const title = `${rowTitle} • ${dept}`;
 
           parsedItems.push({

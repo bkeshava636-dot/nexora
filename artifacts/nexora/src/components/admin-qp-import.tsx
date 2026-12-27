@@ -99,12 +99,16 @@ interface ZipSourceRow {
   semester: string;
   department: string;
   downloadUrl: string;
+  resourceType?: "zip" | "pdf";
   queuedCount: number;
 }
 
 interface ScanZipResult {
   zipId: number;
   title: string;
+  detectedType?: "zip" | "pdf" | "html" | "unknown";
+  skipped?: boolean;
+  skippedReason?: string;
   pdfsFound: number;
   queuedNew: number;
   skippedDuplicate: number;
@@ -113,6 +117,14 @@ interface ScanZipResult {
   unmatched: number;
   uploadedToDrive: number;
   uploadErrors: string[];
+}
+
+interface NormalizeSourcesResult {
+  checked: number;
+  confirmedZips: number;
+  reclassifiedToPdf: Array<{ id: number; title: string; downloadUrl: string }>;
+  removedHtml: Array<{ id: number; title: string; downloadUrl: string; reason: string }>;
+  unreachable: Array<{ id: number; title: string; status: string }>;
 }
 
 interface RetryBatchResult {
@@ -175,11 +187,33 @@ export function AdminQpImport() {
     currentTitle: string;
     totalQueued: number;
     totalDuplicates: number;
+    skippedSources: number;
     failedZips: number;
-    lastError: string;
+    failedDetails: Array<{ id: number; title: string; reason: string; kind: "skipped" | "error" }>;
   } | null>(null);
   const [bitmCheckResult, setBitmCheckResult] = useState<BitmSyncCheckResult | null>(null);
   const stopScanRef = useRef(false);
+
+  const normalizeSourcesMutation = useMutation({
+    mutationFn: () =>
+      customFetch<NormalizeSourcesResult>("/api/admin/qp-import/normalize-sources", {
+        method: "POST",
+      }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
+      toast({
+        title: "Sources Normalized",
+        description: `Fixed ${res.reclassifiedToPdf.length} PDF(s), removed ${res.removedHtml.length} non-QP HTML link(s), verified ${res.confirmedZips} ZIP(s).`,
+      });
+    },
+    onError: (err: Error) => {
+      toast({
+        title: "Source Normalization Failed",
+        description: err.message,
+        variant: "destructive",
+      });
+    },
+  });
 
   const checkBitmSyncMutation = useMutation({
     mutationFn: () =>
@@ -237,8 +271,15 @@ export function AdminQpImport() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
+      if (res.skipped) {
+        toast({
+          title: "Source Skipped (Not a ZIP/PDF)",
+          description: res.skippedReason || "Skipped non-archive link.",
+        });
+        return;
+      }
       toast({
-        title: `Scanned ${res.pdfsFound} PDF(s) from ZIP`,
+        title: `Scanned ${res.pdfsFound} PDF(s) from ${res.detectedType === "pdf" ? "Direct PDF" : "ZIP"}`,
         description: `Queued ${res.queuedNew} new (${res.highConfidence} high, ${res.needsCheck} check, ${res.unmatched} unmatched) • ${res.skippedDuplicate} duplicates skipped${uploadToDrive ? ` • ${res.uploadedToDrive} uploaded to Drive` : ""}.`,
       });
     },
@@ -338,8 +379,9 @@ export function AdminQpImport() {
     stopScanRef.current = false;
     let totalQueued = 0;
     let totalDuplicates = 0;
+    let skippedSources = 0;
     let failedZips = 0;
-    let lastError = "";
+    const failedDetails: Array<{ id: number; title: string; reason: string; kind: "skipped" | "error" }> = [];
 
     setScanAllState({
       running: true,
@@ -348,8 +390,9 @@ export function AdminQpImport() {
       currentTitle: "",
       totalQueued: 0,
       totalDuplicates: 0,
+      skippedSources: 0,
       failedZips: 0,
-      lastError: "",
+      failedDetails: [],
     });
 
     for (let i = 0; i < queue.length; i += 1) {
@@ -362,8 +405,9 @@ export function AdminQpImport() {
         currentTitle: z.title,
         totalQueued,
         totalDuplicates,
+        skippedSources,
         failedZips,
-        lastError,
+        failedDetails: [...failedDetails],
       });
 
       const controller = new AbortController();
@@ -375,13 +419,31 @@ export function AdminQpImport() {
           body: JSON.stringify({ semesterQpId: z.id, uploadToDrive }),
           signal: controller.signal,
         });
-        totalQueued += res.queuedNew;
-        totalDuplicates += res.skippedDuplicate;
+        if (res.skipped) {
+          skippedSources += 1;
+          failedDetails.push({
+            id: z.id,
+            title: z.title,
+            reason: res.skippedReason || "Skipped non-archive source",
+            kind: "skipped",
+          });
+        } else {
+          totalQueued += res.queuedNew;
+          totalDuplicates += res.skippedDuplicate;
+        }
         queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
         queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
       } catch (err) {
         failedZips += 1;
-        lastError = `${z.title}: ${err instanceof Error && err.name === "AbortError" ? "timed out after 75s" : (err as Error).message || "failed"}`;
+        failedDetails.push({
+          id: z.id,
+          title: z.title,
+          reason:
+            err instanceof Error && err.name === "AbortError"
+              ? "timed out after 75s"
+              : (err as Error).message || "failed",
+          kind: "error",
+        });
       } finally {
         window.clearTimeout(timeoutId);
       }
@@ -395,8 +457,9 @@ export function AdminQpImport() {
       currentTitle: stopped ? "Paused by admin" : "Complete",
       totalQueued,
       totalDuplicates,
+      skippedSources,
       failedZips,
-      lastError,
+      failedDetails,
     });
   };
 
@@ -678,7 +741,7 @@ export function AdminQpImport() {
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
           <div className="flex-1">
             <label className="mb-1.5 block text-xs font-bold text-[hsl(var(--foreground))]">
-              Unscanned Official SEM ZIPs ({unscannedZips.length})
+              Unscanned Official Sources ({unscannedZips.length})
             </label>
             <select
               value={selectedZipId}
@@ -689,12 +752,12 @@ export function AdminQpImport() {
             >
               <option value="">
                 {unscannedZips.length === 0
-                  ? "All official ZIPs have already been scanned ✓"
-                  : "Choose an unscanned ZIP archive..."}
+                  ? "All official ZIPs & PDFs have already been scanned ✓"
+                  : "Choose an unscanned ZIP or PDF source..."}
               </option>
               {unscannedZips.map((z) => (
                 <option key={z.id} value={String(z.id)}>
-                  {z.title} ({z.examYear} · {z.semester} · {z.department})
+                  [{z.resourceType === "pdf" ? "PDF" : "ZIP"}] {z.title} ({z.examYear} · {z.semester} · {z.department})
                 </option>
               ))}
             </select>
@@ -756,6 +819,18 @@ export function AdminQpImport() {
 
           <button
             type="button"
+            disabled={normalizeSourcesMutation.isPending || Boolean(scanAllState?.running)}
+            onClick={() => normalizeSourcesMutation.mutate()}
+            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-4 text-xs font-bold hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
+            data-testid="button-normalize-sources"
+            title="Fix mislabeled PDF files and remove non-QP HTML links"
+          >
+            <RefreshCw size={14} className={normalizeSourcesMutation.isPending ? "animate-spin" : ""} />
+            {normalizeSourcesMutation.isPending ? "Fixing..." : "Fix Sources"}
+          </button>
+
+          <button
+            type="button"
             disabled={checkBitmSyncMutation.isPending}
             onClick={() => checkBitmSyncMutation.mutate()}
             className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-4 text-xs font-bold hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
@@ -779,7 +854,8 @@ export function AdminQpImport() {
                   <>
                     {scanAllState.currentTitle}: {scanAllState.totalQueued} new PDF(s) queued
                     {scanAllState.totalDuplicates > 0 ? `, ${scanAllState.totalDuplicates} duplicates skipped` : ""}
-                    {scanAllState.failedZips > 0 ? `, ${scanAllState.failedZips} ZIP(s) failed` : ""}
+                    {scanAllState.skippedSources > 0 ? `, ${scanAllState.skippedSources} non-archive skipped` : ""}
+                    {scanAllState.failedZips > 0 ? `, ${scanAllState.failedZips} failed` : ""}
                   </>
                 )}
               </span>
@@ -795,10 +871,19 @@ export function AdminQpImport() {
                 }}
               />
             </div>
-            {scanAllState.lastError && (
-              <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-                Last error: {scanAllState.lastError}
-              </p>
+            {scanAllState.failedDetails.length > 0 && (
+              <details className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2 text-[11px] text-amber-800 dark:text-amber-200">
+                <summary className="cursor-pointer font-bold">
+                  View {scanAllState.failedDetails.length} skipped/failed source(s)
+                </summary>
+                <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pl-4 list-disc">
+                  {scanAllState.failedDetails.map((d) => (
+                    <li key={`${d.kind}-${d.id}`}>
+                      <span className="font-semibold">{d.title}</span>: {d.reason}
+                    </li>
+                  ))}
+                </ul>
+              </details>
             )}
           </div>
         )}

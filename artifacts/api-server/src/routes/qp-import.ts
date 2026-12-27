@@ -22,9 +22,10 @@ import {
 } from "../lib/college-qp-sync";
 import {
   MAX_ZIP_BYTES,
+  detectDownloadedFileType,
   extractCourseCode,
   extractExamSession,
-  extractPdfEntriesFromZip,
+  extractPdfEntriesFromBuffer,
   extractPdfHeader,
   extractPdfHeaderWithGemini,
   extractSemNum,
@@ -422,13 +423,23 @@ router.post("/admin/qp-import/retry-uploads", requireAdmin, async (req, res) => 
 
       const dl = await fetch(zip.downloadUrl, { signal: AbortSignal.timeout(45000) });
       if (!dl.ok) {
-        errors.push(`ZIP #${zipId}: download HTTP ${dl.status}`);
+        errors.push(`Source #${zipId}: download HTTP ${dl.status}`);
         failed += items.length;
         continue;
       }
 
-      const zipBuf = Buffer.from(await dl.arrayBuffer());
-      const extracted = extractPdfEntriesFromZip(zipBuf);
+      const rawBuf = Buffer.from(await dl.arrayBuffer());
+      const { entries: extracted, reason } = extractPdfEntriesFromBuffer(rawBuf, {
+        downloadUrl: zip.downloadUrl,
+        contentType: dl.headers.get("content-type"),
+        contentDisposition: dl.headers.get("content-disposition"),
+        fallbackTitle: zip.title,
+      });
+      if (extracted.length === 0 && reason) {
+        errors.push(`Source #${zipId}: ${reason}`);
+        failed += items.length;
+        continue;
+      }
       const pdfByHash = new Map(extracted.map((p) => [p.sha256, p]));
 
       for (const item of items) {
@@ -670,15 +681,15 @@ router.post("/admin/qp-import/check-bitm-sync", requireAdmin, async (_req, res) 
   }
 });
 
-// GET /api/admin/qp-import/zips (Lists official ZIP files available to scan)
+// GET /api/admin/qp-import/zips (Lists official ZIP and direct PDF sources available to scan)
 router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
   try {
     await ensureTables();
-    const [zips, queueCounts] = await Promise.all([
+    const [sources, queueCounts] = await Promise.all([
       db
         .select()
         .from(semesterQps)
-        .where(eq(semesterQps.resourceType, "zip"))
+        .where(inArray(semesterQps.resourceType, ["zip", "pdf"]))
         .orderBy(desc(semesterQps.examYear), desc(semesterQps.id)),
       db
         .select({
@@ -695,13 +706,14 @@ router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
     }
 
     res.json(
-      zips.map((z) => ({
+      sources.map((z) => ({
         id: z.id,
         title: z.title || `${z.examYear} • ${z.semester} • ${z.department}`,
         examYear: z.examYear,
         semester: z.semester,
         department: z.department,
         downloadUrl: z.downloadUrl,
+        resourceType: z.resourceType === "pdf" ? "pdf" : "zip",
         queuedCount: countMap.get(z.id) || 0,
       })),
     );
@@ -710,12 +722,138 @@ router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
   }
 });
 
-// POST /api/admin/qp-import/scan-zip (One-click server-side extraction of 1 ZIP)
+// POST /api/admin/qp-import/normalize-sources
+// Detects mislabeled ZIP rows (direct PDFs vs non-QP HTML pages), fixes PDF resource_type='pdf',
+// and removes non-QP HTML webpage links (e.g. faculty-list, VTU model question paper page).
+router.post("/admin/qp-import/normalize-sources", requireAdmin, async (_req, res) => {
+  if (!acquireScanLock()) {
+    res.status(409).json({
+      error: "scan_in_progress",
+      message: "A scan job is currently running. Please wait a moment and try again.",
+    });
+    return;
+  }
+
+  try {
+    await ensureTables();
+    const rows = await db
+      .select()
+      .from(semesterQps)
+      .where(eq(semesterQps.resourceType, "zip"));
+
+    const reclassifiedToPdf: Array<{ id: number; title: string; downloadUrl: string }> = [];
+    const removedHtml: Array<{ id: number; title: string; downloadUrl: string; reason: string }> = [];
+    const unreachable: Array<{ id: number; title: string; status: string }> = [];
+    let confirmedZips = 0;
+
+    for (const row of rows) {
+      const url = (row.downloadUrl || "").trim();
+      const lowerUrl = url.toLowerCase();
+
+      // Immediately remove known non-QP HTML pages
+      if (
+        lowerUrl.includes("/academics/faculty-list") ||
+        lowerUrl.includes("vtu.ac.in/model-question-paper")
+      ) {
+        await db.delete(semesterQps).where(eq(semesterQps.id, row.id));
+        removedHtml.push({
+          id: row.id,
+          title: row.title || url,
+          downloadUrl: url,
+          reason: "Non-QP webpage removed",
+        });
+        continue;
+      }
+
+      // Fast URL extension check for .pdf files hosted inside /zip/ folders
+      let cleanPath = "";
+      try {
+        cleanPath = new URL(url).pathname.toLowerCase();
+      } catch {
+        cleanPath = lowerUrl.split("?")[0].split("#")[0];
+      }
+
+      if (cleanPath.endsWith(".pdf")) {
+        await db
+          .update(semesterQps)
+          .set({ resourceType: "pdf" })
+          .where(eq(semesterQps.id, row.id));
+        reclassifiedToPdf.push({
+          id: row.id,
+          title: row.title || url,
+          downloadUrl: url,
+        });
+        continue;
+      }
+
+      // Lightweight range-byte / HEAD probe (no full file download)
+      try {
+        const probe = await fetch(url, {
+          method: "GET",
+          headers: { Range: "bytes=0-127" },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!probe.ok && probe.status !== 206) {
+          unreachable.push({ id: row.id, title: row.title || url, status: `HTTP ${probe.status}` });
+          continue;
+        }
+        const chunk = Buffer.from(await probe.arrayBuffer());
+        const detected = detectDownloadedFileType(chunk, probe.headers.get("content-type"));
+
+        if (detected === "pdf") {
+          await db
+            .update(semesterQps)
+            .set({ resourceType: "pdf" })
+            .where(eq(semesterQps.id, row.id));
+          reclassifiedToPdf.push({
+            id: row.id,
+            title: row.title || url,
+            downloadUrl: url,
+          });
+        } else if (detected === "html") {
+          await db.delete(semesterQps).where(eq(semesterQps.id, row.id));
+          removedHtml.push({
+            id: row.id,
+            title: row.title || url,
+            downloadUrl: url,
+            reason: "Returned text/html webpage instead of ZIP/PDF",
+          });
+        } else {
+          confirmedZips += 1;
+        }
+      } catch (probeErr) {
+        unreachable.push({
+          id: row.id,
+          title: row.title || url,
+          status: (probeErr as Error).message || "Network error",
+        });
+      }
+    }
+
+    res.json({
+      checked: rows.length,
+      confirmedZips,
+      reclassifiedToPdf,
+      removedHtml,
+      unreachable,
+    });
+  } catch (err) {
+    logger.error({ err }, "Failed to normalize semester QP sources");
+    res.status(500).json({
+      error: "normalize_failed",
+      message: (err as Error).message || "Failed to normalize sources.",
+    });
+  } finally {
+    releaseScanLock();
+  }
+});
+
+// POST /api/admin/qp-import/scan-zip (One-click server-side extraction of 1 ZIP or direct PDF)
 router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
   if (!acquireScanLock()) {
     res.status(409).json({
       error: "scan_in_progress",
-      message: "Another ZIP scan is currently running. Please wait a moment and try again.",
+      message: "Another scan is currently running. Please wait a moment and try again.",
     });
     return;
   }
@@ -733,7 +871,7 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
     await ensureTables();
     const [zip] = await db.select().from(semesterQps).where(eq(semesterQps.id, semesterQpId));
     if (!zip || !zip.downloadUrl) {
-      res.status(404).json({ error: "not_found", message: "ZIP record not found." });
+      res.status(404).json({ error: "not_found", message: "Source record not found." });
       return;
     }
 
@@ -741,21 +879,54 @@ router.post("/admin/qp-import/scan-zip", requireAdmin, async (req, res) => {
     if (!dl.ok) {
       res.status(502).json({
         error: "download_failed",
-        message: `Could not download ZIP from source (HTTP ${dl.status}).`,
+        message: `Could not download source file (HTTP ${dl.status}).`,
       });
       return;
     }
 
-    const zipBuf = Buffer.from(await dl.arrayBuffer());
-    if (zipBuf.length > MAX_ZIP_BYTES) {
+    const rawBuf = Buffer.from(await dl.arrayBuffer());
+    if (rawBuf.length > MAX_ZIP_BYTES) {
       res.status(413).json({
         error: "zip_too_large",
-        message: "ZIP archive exceeds the 60 MB server limit. Use the CLI script for this file.",
+        message: "Archive exceeds the 60 MB server limit. Use the CLI script for this file.",
       });
       return;
     }
 
-    const extractedPdfs = extractPdfEntriesFromZip(zipBuf);
+    const { detectedType, entries: extractedPdfs, reason } = extractPdfEntriesFromBuffer(rawBuf, {
+      downloadUrl: zip.downloadUrl,
+      contentType: dl.headers.get("content-type"),
+      contentDisposition: dl.headers.get("content-disposition"),
+      fallbackTitle: zip.title,
+    });
+
+    // Self-heal DB resource_type when a direct PDF was mislabeled as zip
+    if (detectedType === "pdf" && zip.resourceType !== "pdf") {
+      await db
+        .update(semesterQps)
+        .set({ resourceType: "pdf" })
+        .where(eq(semesterQps.id, zip.id));
+    }
+
+    // Gracefully skip non-QP HTML links or unsupported formats instead of throwing HTTP 500
+    if (detectedType === "html" || (extractedPdfs.length === 0 && reason)) {
+      res.json({
+        zipId: zip.id,
+        title: zip.title || `${zip.examYear} • ${zip.semester} • ${zip.department}`,
+        detectedType,
+        skipped: true,
+        skippedReason: reason || "Source is not a downloadable ZIP or PDF.",
+        pdfsFound: 0,
+        queuedNew: 0,
+        skippedDuplicate: 0,
+        highConfidence: 0,
+        needsCheck: 0,
+        unmatched: 0,
+        uploadedToDrive: 0,
+        uploadErrors: [],
+      });
+      return;
+    }
     const [allSubjects, allSemesters, aliasRows, existingHashes] = await Promise.all([
       db.select({ id: subjects.id, name: subjects.name, semesterId: subjects.semesterId }).from(subjects),
       db.select({ id: semesters.id, name: semesters.name }).from(semesters),
