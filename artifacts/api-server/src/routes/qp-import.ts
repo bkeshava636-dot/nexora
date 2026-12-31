@@ -90,6 +90,28 @@ async function markSourceScanned(sourceId: number): Promise<void> {
   }
 }
 
+async function unmarkSourceScanned(sourceId: number): Promise<void> {
+  if (!Number.isInteger(sourceId) || sourceId <= 0) return;
+  try {
+    const current = await getScannedSourceIds();
+    if (!current.delete(sourceId)) return;
+    const serialized = JSON.stringify([...current].sort((a, b) => a - b));
+    await db
+      .insert(appSettings)
+      .values({
+        key: SCANNED_SOURCES_SETTING_KEY,
+        value: serialized,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: appSettings.key,
+        set: { value: serialized, updatedAt: new Date() },
+      });
+  } catch (err) {
+    logger.warn({ err, sourceId }, "Failed to unmark scanned source id");
+  }
+}
+
 function releaseScanLock(): void {
   isScanningZip = false;
   scanLockStartedAt = 0;
@@ -766,6 +788,83 @@ router.get("/admin/qp-import/zips", requireAdmin, async (_req, res) => {
       }),
     );
   } catch (err) {
+    if (!handleDbError(err, res)) throw err;
+  }
+});
+
+// PUT /api/admin/qp-import/sources/:id (Replace a source URL/type and optionally re-queue for scanning)
+router.put("/admin/qp-import/sources/:id", requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: "invalid_request", message: "Invalid source id." });
+    return;
+  }
+
+  const rawUrl = typeof req.body?.downloadUrl === "string" ? req.body.downloadUrl.trim() : "";
+  if (!rawUrl || (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://"))) {
+    res.status(400).json({
+      error: "invalid_url",
+      message: "Please provide a valid http:// or https:// download URL.",
+    });
+    return;
+  }
+
+  try {
+    await ensureTables();
+    const [existing] = await db.select().from(semesterQps).where(eq(semesterQps.id, id));
+    if (!existing) {
+      res.status(404).json({ error: "not_found", message: "Source record not found." });
+      return;
+    }
+
+    const cleanPath = (() => {
+      try {
+        return new URL(rawUrl).pathname.toLowerCase();
+      } catch {
+        return rawUrl.toLowerCase().split("?")[0].split("#")[0];
+      }
+    })();
+
+    const requestedType = req.body?.resourceType;
+    const nextType: "zip" | "pdf" =
+      requestedType === "pdf" || requestedType === "zip"
+        ? requestedType
+        : cleanPath.endsWith(".pdf")
+        ? "pdf"
+        : existing.resourceType === "pdf"
+        ? "pdf"
+        : "zip";
+
+    const nextTitle =
+      typeof req.body?.title === "string" && req.body.title.trim()
+        ? sanitizePgText(req.body.title).slice(0, 200)
+        : existing.title;
+
+    const [updated] = await db
+      .update(semesterQps)
+      .set({
+        downloadUrl: rawUrl,
+        resourceType: nextType,
+        title: nextTitle,
+      })
+      .where(eq(semesterQps.id, id))
+      .returning();
+
+    if (req.body?.resetScanned !== false) {
+      await unmarkSourceScanned(id);
+    }
+
+    res.json({
+      id: updated.id,
+      title: updated.title,
+      examYear: updated.examYear,
+      semester: updated.semester,
+      department: updated.department,
+      downloadUrl: updated.downloadUrl,
+      resourceType: updated.resourceType === "pdf" ? "pdf" : "zip",
+    });
+  } catch (err) {
+    logger.error({ err, id }, "Failed to replace source URL");
     if (!handleDbError(err, res)) throw err;
   }
 });

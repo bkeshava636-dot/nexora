@@ -5,8 +5,10 @@ import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
 import { invalidateAiCatalogCache } from "./lib/ai-cache";
+import { antiScrapeMiddleware } from "./middlewares/anti-scrape";
 
 const app: Express = express();
+app.set("trust proxy", 1);
 
 app.use(
   pinoHttp({
@@ -88,6 +90,7 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
+app.use("/api", antiScrapeMiddleware);
 app.use("/api", router);
 
 app.use((req: Request, res: Response) => {

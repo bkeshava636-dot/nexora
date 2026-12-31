@@ -195,6 +195,76 @@ export function AdminQpImport() {
   const [bitmCheckResult, setBitmCheckResult] = useState<BitmSyncCheckResult | null>(null);
   const stopScanRef = useRef(false);
 
+  // Replace Source modal state (allows admin to swap broken URLs like 22PWS47 and re-scan)
+  const [manageSourcesOpen, setManageSourcesOpen] = useState(false);
+  const [sourceSearch, setSourceSearch] = useState("");
+  const [editingSource, setEditingSource] = useState<ZipSourceRow | null>(null);
+  const [replaceUrl, setReplaceUrl] = useState("");
+  const [replaceTitle, setReplaceTitle] = useState("");
+  const [replaceType, setReplaceType] = useState<"zip" | "pdf">("pdf");
+
+  const replaceSourceMutation = useMutation({
+    mutationFn: async ({
+      id,
+      downloadUrl,
+      title,
+      resourceType,
+      rescan,
+    }: {
+      id: number;
+      downloadUrl: string;
+      title: string;
+      resourceType: "zip" | "pdf";
+      rescan: boolean;
+    }) => {
+      const updated = await customFetch<ZipSourceRow>(`/api/admin/qp-import/sources/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          downloadUrl,
+          title,
+          resourceType,
+          resetScanned: true,
+        }),
+      });
+      if (rescan) {
+        const scanRes = await customFetch<ScanZipResult>("/api/admin/qp-import/scan-zip", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ semesterQpId: id, uploadToDrive }),
+        });
+        return { updated, scanRes };
+      }
+      return { updated, scanRes: null };
+    },
+    onSuccess: ({ scanRes }) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import/zips"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/qp-import"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/semester-qps"] });
+      setEditingSource(null);
+      if (scanRes) {
+        toast({
+          title: scanRes.skipped ? "Source Replaced (Skipped on Scan)" : "Source Replaced & Scanned",
+          description: scanRes.skipped
+            ? scanRes.skippedReason || "New link did not return a PDF/ZIP."
+            : `Queued ${scanRes.queuedNew} new PDF(s) (${scanRes.skippedDuplicate} duplicates).`,
+        });
+      } else {
+        toast({
+          title: "Source Updated",
+          description: "The source URL has been replaced and moved back to Unscanned.",
+        });
+      }
+    },
+    onError: (err: Error) => {
+      toast({
+        title: "Failed to Replace Source",
+        description: err.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   const normalizeSourcesMutation = useMutation({
     mutationFn: () =>
       customFetch<NormalizeSourcesResult>("/api/admin/qp-import/normalize-sources", {
@@ -820,6 +890,21 @@ export function AdminQpImport() {
 
           <button
             type="button"
+            onClick={() => {
+              setSourceSearch("");
+              setEditingSource(null);
+              setManageSourcesOpen(true);
+            }}
+            className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-4 text-xs font-bold hover:bg-[hsl(var(--muted))] cursor-pointer"
+            data-testid="button-replace-source"
+            title="Replace a broken source URL with a working PDF or ZIP link"
+          >
+            <Pencil size={13} />
+            Replace Source
+          </button>
+
+          <button
+            type="button"
             disabled={normalizeSourcesMutation.isPending || Boolean(scanAllState?.running)}
             onClick={() => normalizeSourcesMutation.mutate()}
             className="focus-ring inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-4 text-xs font-bold hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
@@ -1442,6 +1527,177 @@ export function AdminQpImport() {
               ))
             )}
           </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Replace / Manage Official Sources Modal */}
+      <Dialog
+        open={manageSourcesOpen}
+        onOpenChange={(open) => {
+          setManageSourcesOpen(open);
+          if (!open) setEditingSource(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-base">
+              {editingSource ? "Replace Official Source" : "Manage & Replace Sources"}
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              {editingSource
+                ? "Paste a working PDF or ZIP download URL to replace this source. Saving automatically resets it for scanning."
+                : "Search any ZIP or PDF source (including already-scanned or skipped links) to replace its URL."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {editingSource ? (
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="mb-1 block font-bold">Title</label>
+                <input
+                  type="text"
+                  value={replaceTitle}
+                  onChange={(e) => setReplaceTitle(e.target.value)}
+                  className="input-style h-9 w-full text-xs"
+                />
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-4">
+                <div className="sm:col-span-3">
+                  <label className="mb-1 block font-bold">New Source URL (PDF or ZIP)</label>
+                  <input
+                    type="url"
+                    autoFocus
+                    value={replaceUrl}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setReplaceUrl(val);
+                      if (val.toLowerCase().split("?")[0].endsWith(".pdf")) setReplaceType("pdf");
+                      else if (val.toLowerCase().split("?")[0].endsWith(".zip")) setReplaceType("zip");
+                    }}
+                    placeholder="https://..."
+                    className="input-style h-9 w-full text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-bold">Type</label>
+                  <select
+                    value={replaceType}
+                    onChange={(e) => setReplaceType(e.target.value === "zip" ? "zip" : "pdf")}
+                    className="input-style h-9 w-full text-xs font-semibold"
+                  >
+                    <option value="pdf">PDF</option>
+                    <option value="zip">ZIP</option>
+                  </select>
+                </div>
+              </div>
+
+              <p className="truncate text-[11px] text-[hsl(var(--muted-foreground))]">
+                Previous URL: <span className="font-mono">{editingSource.downloadUrl}</span>
+              </p>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingSource(null)}
+                  className="focus-ring rounded-xl border border-[hsl(var(--border))] px-3.5 py-2 font-bold hover:bg-[hsl(var(--muted))] cursor-pointer"
+                >
+                  Back
+                </button>
+                <button
+                  type="button"
+                  disabled={!replaceUrl.trim() || replaceSourceMutation.isPending}
+                  onClick={() =>
+                    replaceSourceMutation.mutate({
+                      id: editingSource.id,
+                      downloadUrl: replaceUrl.trim(),
+                      title: replaceTitle.trim() || editingSource.title,
+                      resourceType: replaceType,
+                      rescan: false,
+                    })
+                  }
+                  className="focus-ring rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3.5 py-2 font-bold hover:bg-[hsl(var(--muted))] disabled:opacity-50 cursor-pointer"
+                >
+                  Save Only
+                </button>
+                <button
+                  type="button"
+                  disabled={!replaceUrl.trim() || replaceSourceMutation.isPending}
+                  onClick={() =>
+                    replaceSourceMutation.mutate({
+                      id: editingSource.id,
+                      downloadUrl: replaceUrl.trim(),
+                      title: replaceTitle.trim() || editingSource.title,
+                      resourceType: replaceType,
+                      rescan: true,
+                    })
+                  }
+                  className="focus-ring inline-flex items-center gap-1.5 rounded-xl bg-[hsl(var(--primary))] px-4 py-2 font-bold text-[hsl(var(--primary-foreground))] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {replaceSourceMutation.isPending && <Loader2 size={13} className="animate-spin" />}
+                  Save &amp; Re-Scan Now
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="relative">
+                <Search
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))]"
+                />
+                <input
+                  type="search"
+                  autoFocus
+                  value={sourceSearch}
+                  onChange={(e) => setSourceSearch(e.target.value)}
+                  placeholder="Search source title, branch, semester, year, or URL..."
+                  className="input-style h-9 w-full pl-9 text-xs"
+                />
+              </div>
+              <div className="max-h-80 space-y-1.5 overflow-y-auto pr-1 text-xs">
+                {zipSources
+                  .filter((z) => {
+                    const q = sourceSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return `${z.title} ${z.department} ${z.semester} ${z.examYear} ${z.downloadUrl}`
+                      .toLowerCase()
+                      .includes(q);
+                  })
+                  .slice(0, 80)
+                  .map((z) => (
+                    <div
+                      key={z.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background)/.6)] px-3 py-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-bold text-[hsl(var(--foreground))]">
+                          <span className="mr-1.5 rounded bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px]">
+                            {z.resourceType === "pdf" ? "PDF" : "ZIP"}
+                          </span>
+                          {z.title}
+                        </p>
+                        <p className="truncate text-[10px] text-[hsl(var(--muted-foreground))] font-mono">
+                          {z.downloadUrl}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSource(z);
+                          setReplaceTitle(z.title);
+                          setReplaceUrl(z.downloadUrl);
+                          setReplaceType(z.resourceType === "pdf" ? "pdf" : "zip");
+                        }}
+                        className="focus-ring shrink-0 inline-flex items-center gap-1 rounded-lg bg-[hsl(var(--primary))] px-2.5 py-1.5 text-[11px] font-bold text-[hsl(var(--primary-foreground))] hover:opacity-90 cursor-pointer"
+                      >
+                        <Pencil size={11} /> Replace
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
         </DialogContent>
       </Dialog>
     </div>
