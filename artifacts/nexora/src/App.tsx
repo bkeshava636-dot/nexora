@@ -5,7 +5,7 @@ import {
   AlertTriangle, ArrowLeft, ArrowRight, BarChart3, Bug, MessageSquare, MessageSquarePlus, BadgeCheck, BookOpen, Calendar, Check, CheckCircle2, ChevronDown, ChevronRight,
   CircleAlert, ClipboardList, Clock3, Download, ExternalLink, Eye, EyeOff, FileArchive, FileCheck, FileDown, FileText, FileUp, Filter, Flag, FolderOpen, GitBranch, GraduationCap, KeyRound, Layers3,
   LayoutDashboard, LibraryBig, Link2, Loader2, Lock, LogOut, Menu, MoreHorizontal, Pencil, Plus, RotateCcw, Search, Send, ShieldCheck, ShoppingBag,
-  RefreshCw, SlidersHorizontal, Sparkles, Trash2, Unlink, Upload, Mail, User, Users, X, Zap,
+  RefreshCw, SlidersHorizontal, Sparkles, Trash2, Unlink, Upload, UploadCloud, Mail, User, Users, X, Zap,
 } from "lucide-react";
 import { ApiWakeOverlay } from "@/components/api-wake-overlay";
 import { BuyMePaneerFooter } from "@/components/buy-me-paneer";
@@ -7129,6 +7129,266 @@ function AdminBulkLinkDialog({
   );
 }
 
+function AdminReplaceResourceDialog({
+  resource,
+  open,
+  onOpenChange,
+}: {
+  resource: Resource | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [mode, setMode] = useState<"upload" | "link">("upload");
+  const [file, setFile] = useState<File | null>(null);
+  const [driveUrl, setDriveUrl] = useState("");
+  const [title, setTitle] = useState("");
+  const [isUploading, setIsUploading] = useState(false);
+  const [progressText, setProgressText] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (resource && open) {
+      setMode("upload");
+      setFile(null);
+      setDriveUrl("");
+      setTitle(resource.title);
+      setIsUploading(false);
+      setProgressText("");
+      setError("");
+    }
+  }, [resource, open]);
+
+  const updateResource = useUpdateResource({
+    mutation: {
+      onSuccess: () => {
+        queryClient.invalidateQueries({ queryKey: getListResourcesQueryKey() });
+        queryClient.invalidateQueries({ queryKey: ["/api/branches"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/resources"] });
+        toast({
+          title: "Resource replaced",
+          description: "The file was replaced while keeping all subject links and badges intact.",
+        });
+        onOpenChange(false);
+      },
+      onError: (err: unknown) => {
+        setError(getErrorMessage(err) || "Could not replace resource.");
+      },
+    },
+  });
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!resource || isUploading || updateResource.isPending) return;
+    setError("");
+
+    let nextUrl = driveUrl.trim();
+    if (mode === "upload") {
+      if (!file) {
+        setError("Please select a file to upload.");
+        return;
+      }
+      if (!GOOGLE_APPS_SCRIPT_WEBAPP_URL) {
+        setError("Google Apps Script upload URL is not configured. Use the Paste Link option instead.");
+        return;
+      }
+      try {
+        setIsUploading(true);
+        setProgressText("Reading file...");
+        const base64Data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = reader.result as string;
+            resolve(result.includes(",") ? result.split(",")[1] : result);
+          };
+          reader.onerror = (err) => reject(err);
+          reader.readAsDataURL(file);
+        });
+
+        setProgressText("Uploading replacement to Google Drive...");
+        const response = await fetch(GOOGLE_APPS_SCRIPT_WEBAPP_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({
+            fileBase64: base64Data,
+            fileName: file.name,
+            mimeType: file.type || "application/pdf",
+          }),
+        });
+        if (!response.ok) {
+          throw new Error(`Upload failed (HTTP ${response.status}).`);
+        }
+        const json = await response.json();
+        if (json.status !== "success" || !json.fileUrl) {
+          throw new Error(json.message || "Google Drive uploader returned no URL.");
+        }
+        nextUrl = json.fileUrl;
+      } catch (err) {
+        setError(getErrorMessage(err) || "Failed to upload replacement file.");
+        setIsUploading(false);
+        setProgressText("");
+        return;
+      } finally {
+        setIsUploading(false);
+        setProgressText("");
+      }
+    } else {
+      if (!nextUrl || !isValidGoogleDriveUrl(nextUrl)) {
+        setError(googleDriveUrlHint);
+        return;
+      }
+    }
+
+    updateResource.mutate({
+      id: resource.id,
+      data: {
+        googleDriveUrl: nextUrl,
+        ...(title.trim() && title.trim() !== resource.title ? { title: title.trim() } : {}),
+      },
+    });
+  };
+
+  if (!resource) return null;
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2 text-base">
+            <UploadCloud size={18} className="text-[hsl(var(--primary))]" />
+            Replace Resource File
+          </DialogTitle>
+          <DialogDescription className="text-xs">
+            Swap the file for <strong>{resource.title}</strong>. Subject links, verification, featured status, and views stay unchanged.
+          </DialogDescription>
+        </DialogHeader>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="grid grid-cols-2 gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.3)] p-1 text-xs font-bold">
+            <button
+              type="button"
+              onClick={() => {
+                setMode("upload");
+                setError("");
+              }}
+              className={`focus-ring rounded-lg py-1.5 transition-colors cursor-pointer ${
+                mode === "upload"
+                  ? "bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs"
+                  : "text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
+              }`}
+            >
+              Upload New File
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode("link");
+                setError("");
+              }}
+              className={`focus-ring rounded-lg py-1.5 transition-colors cursor-pointer ${
+                mode === "link"
+                  ? "bg-[hsl(var(--card))] text-[hsl(var(--foreground))] shadow-xs"
+                  : "text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
+              }`}
+            >
+              Paste Drive Link
+            </button>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-[hsl(var(--muted-foreground))]">
+              Title (optional to update)
+            </label>
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="input-style h-9 w-full text-xs"
+            />
+          </div>
+
+          {mode === "upload" ? (
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-[hsl(var(--muted-foreground))]">
+                Select Replacement File (PDF, DOC, PPT, etc.)
+              </label>
+              <input
+                type="file"
+                accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.zip,.png,.jpg,.jpeg"
+                onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                className="block w-full rounded-xl border border-dashed border-[hsl(var(--border))] bg-[hsl(var(--background))] p-3 text-xs file:mr-3 file:rounded-lg file:border-0 file:bg-[hsl(var(--primary))] file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-[hsl(var(--primary-foreground))] cursor-pointer"
+                data-testid="input-replace-resource-file"
+              />
+              {file && (
+                <p className="mt-1.5 text-[11px] font-semibold text-[hsl(var(--muted-foreground))]">
+                  Selected: {file.name} ({(file.size / 1024 / 1024).toFixed(2)} MB)
+                </p>
+              )}
+            </div>
+          ) : (
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-[hsl(var(--muted-foreground))]">
+                New Google Drive URL
+              </label>
+              <input
+                type="url"
+                value={driveUrl}
+                onChange={(e) => setDriveUrl(e.target.value)}
+                placeholder="https://drive.google.com/file/d/..."
+                className="input-style h-9 w-full text-xs font-mono"
+                data-testid="input-replace-resource-url"
+              />
+            </div>
+          )}
+
+          <p className="truncate text-[11px] text-[hsl(var(--muted-foreground))]">
+            Current:{" "}
+            <a
+              href={resource.googleDriveUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline hover:text-[hsl(var(--foreground))]"
+            >
+              {resource.googleDriveUrl}
+            </a>
+          </p>
+
+          {progressText && (
+            <p className="flex items-center gap-2 text-xs font-semibold text-[hsl(var(--primary))]">
+              <Loader2 size={13} className="animate-spin" /> {progressText}
+            </p>
+          )}
+          {error && (
+            <p className="rounded-lg bg-[hsl(var(--destructive)/.1)] px-3 py-2 text-xs font-semibold text-[hsl(var(--destructive))]">
+              {error}
+            </p>
+          )}
+
+          <DialogFooter className="gap-2 sm:gap-0">
+            <button
+              type="button"
+              onClick={() => onOpenChange(false)}
+              disabled={isUploading || updateResource.isPending}
+              className="focus-ring rounded-xl border border-[hsl(var(--border))] px-4 py-2 text-xs font-bold hover:bg-[hsl(var(--muted))] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isUploading || updateResource.isPending}
+              className="focus-ring inline-flex items-center justify-center gap-1.5 rounded-xl bg-[hsl(var(--primary))] px-4 py-2 text-xs font-bold text-[hsl(var(--primary-foreground))] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              data-testid="button-confirm-replace-resource"
+            >
+              {(isUploading || updateResource.isPending) && <Loader2 size={13} className="animate-spin" />}
+              Replace Resource
+            </button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function AdminEditResourceDialog({
   resource,
   open,
@@ -7542,6 +7802,7 @@ function AdminResources() {
   const [onlyFeatured, setOnlyFeatured] = useState(false);
   const [onlyNew, setOnlyNew] = useState(false);
   const [editingResource, setEditingResource] = useState<Resource | null>(null);
+  const [replacingResource, setReplacingResource] = useState<Resource | null>(null);
   const [linkingResource, setLinkingResource] = useState<Resource | null>(null);
   const [selectedResourceIds, setSelectedResourceIds] = useState<number[]>([]);
   const [bulkLinkDialogOpen, setBulkLinkDialogOpen] = useState(false);
@@ -8126,6 +8387,17 @@ function AdminResources() {
                           <button
                             type="button"
                             disabled={isRowBusy}
+                            onClick={() => setReplacingResource(resource)}
+                            className="focus-ring rounded-lg p-2 text-[hsl(var(--primary))] hover:bg-[hsl(var(--primary)/.1)] disabled:opacity-50"
+                            title="Replace file (upload new PDF or paste new Drive link)"
+                            aria-label={`Replace file for ${resource.title}`}
+                            data-testid={`button-replace-resource-${resource.id}`}
+                          >
+                            <UploadCloud size={15} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isRowBusy}
                             onClick={() => setEditingResource(resource)}
                             className="focus-ring rounded-lg p-2 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] disabled:opacity-50"
                             title="Edit resource"
@@ -8175,6 +8447,14 @@ function AdminResources() {
           </div>
         )}
       </div>
+
+      <AdminReplaceResourceDialog
+        resource={replacingResource}
+        open={Boolean(replacingResource)}
+        onOpenChange={(open) => {
+          if (!open) setReplacingResource(null);
+        }}
+      />
 
       <AdminEditResourceDialog
         resource={editingResource}
