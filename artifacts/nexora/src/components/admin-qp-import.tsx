@@ -1538,8 +1538,8 @@ export function AdminQpImport() {
           if (!open) setEditingSource(null);
         }}
       >
-        <DialogContent className="sm:max-w-2xl">
-          <DialogHeader>
+        <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-2xl max-h-[90vh] overflow-y-auto overflow-x-hidden p-5 sm:p-6">
+          <DialogHeader className="min-w-0 pr-6 text-left">
             <DialogTitle className="text-base">
               {editingSource ? "Replace Official Source" : "Manage & Replace Sources"}
             </DialogTitle>
@@ -1592,7 +1592,7 @@ export function AdminQpImport() {
                 </div>
               </div>
 
-              <p className="truncate text-[11px] text-[hsl(var(--muted-foreground))]">
+              <p className="break-all rounded-lg bg-[hsl(var(--muted)/.3)] px-2.5 py-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
                 Previous URL: <span className="font-mono">{editingSource.downloadUrl}</span>
               </p>
 

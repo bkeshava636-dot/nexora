@@ -7252,18 +7252,18 @@ function AdminReplaceResourceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
+      <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-lg max-h-[90vh] overflow-y-auto overflow-x-hidden p-5 sm:p-6">
+        <DialogHeader className="min-w-0 pr-6 text-left">
           <DialogTitle className="flex items-center gap-2 text-base">
-            <UploadCloud size={18} className="text-[hsl(var(--primary))]" />
+            <UploadCloud size={18} className="shrink-0 text-[hsl(var(--primary))]" />
             Replace Resource File
           </DialogTitle>
-          <DialogDescription className="text-xs">
+          <DialogDescription className="text-xs break-words">
             Swap the file for <strong>{resource.title}</strong>. Subject links, verification, featured status, and views stay unchanged.
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} className="mt-2 min-w-0 space-y-4">
           <div className="grid grid-cols-2 gap-2 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.3)] p-1 text-xs font-bold">
             <button
               type="button"
@@ -7341,30 +7341,30 @@ function AdminReplaceResourceDialog({
             </div>
           )}
 
-          <p className="truncate text-[11px] text-[hsl(var(--muted-foreground))]">
-            Current:{" "}
+          <div className="min-w-0 rounded-lg border border-[hsl(var(--border)/.7)] bg-[hsl(var(--muted)/.3)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))]">
+            <span className="font-semibold text-[hsl(var(--foreground))]">Current file: </span>
             <a
               href={resource.googleDriveUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="underline hover:text-[hsl(var(--foreground))]"
+              className="break-all underline hover:text-[hsl(var(--foreground))]"
             >
               {resource.googleDriveUrl}
             </a>
-          </p>
+          </div>
 
           {progressText && (
             <p className="flex items-center gap-2 text-xs font-semibold text-[hsl(var(--primary))]">
-              <Loader2 size={13} className="animate-spin" /> {progressText}
+              <Loader2 size={13} className="shrink-0 animate-spin" /> {progressText}
             </p>
           )}
           {error && (
-            <p className="rounded-lg bg-[hsl(var(--destructive)/.1)] px-3 py-2 text-xs font-semibold text-[hsl(var(--destructive))]">
+            <p className="break-words rounded-lg bg-[hsl(var(--destructive)/.1)] px-3 py-2 text-xs font-semibold text-[hsl(var(--destructive))]">
               {error}
             </p>
           )}
 
-          <DialogFooter className="gap-2 sm:gap-0">
+          <DialogFooter className="flex-row justify-end gap-2 pt-1">
             <button
               type="button"
               onClick={() => onOpenChange(false)}
